@@ -1,0 +1,623 @@
+"""
+数据模块 - 抓取 + 清洗 合并
+新浪抓取 + 新浪复权因子（前复权）
+保存时记录复权状态
+"""
+import akshare as ak
+import pandas as pd
+import numpy as np
+import os
+import re
+import json
+import time
+import random
+import datetime
+import requests
+from config import settings as cfg
+
+
+# ==================== 复权因子处理 ====================
+
+def get_sina_adjust_factors(symbol, kind="qfq"):
+    """获取新浪复权因子序列，返回 {日期字符串: 因子}"""
+    if symbol.startswith(("5", "6", "9")):
+        sina_symbol = "sh" + symbol
+    else:
+        sina_symbol = "sz" + symbol
+
+    url = f"https://finance.sina.com.cn/realstock/company/{sina_symbol}/{kind}.js"
+    try:
+        r = requests.get(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://finance.sina.com.cn/"
+        }, timeout=10)
+        r.raise_for_status()
+    except Exception:
+        return {}
+
+    text = r.text
+    brace = text.find("{")
+    if brace < 0:
+        return {}
+
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text[brace:])
+    except Exception:
+        return {}
+
+    factors = {}
+    for item in data.get("data", []):
+        d = item.get("d")
+        u = item.get("u")          # 累计分红（元/股）；f 恒为 "1"，不是因子
+        if d and u is not None:
+            try:
+                factors[d] = float(u)
+            except Exception:
+                continue
+    return factors
+
+
+def apply_adjustment(df, factors, kind="qfq"):
+    """将复权因子应用到K线（向量化）"""
+    if not factors or df.empty:
+        return df
+
+    df = df.copy()
+    df["_ds"] = df["日期"].dt.strftime("%Y-%m-%d")
+
+    sorted_dates = sorted(factors.keys())
+    factor_arr = np.array([factors[d] for d in sorted_dates])
+
+    idx = np.searchsorted(np.array(sorted_dates), df["_ds"].values, side="right") - 1
+    u_arr = np.where(
+        idx >= 0,
+        factor_arr[np.clip(idx, 0, len(factor_arr) - 1)],
+        0.0
+    )
+
+    for col in ["开盘", "最高", "最低", "收盘"]:
+        if kind == "qfq":
+            df[col] = df[col] - u_arr
+        else:
+            df[col] = df[col] + u_arr
+
+    df = df.drop(columns=["_ds"])
+    return df
+
+
+# ==================== 抓取部分 ====================
+
+_SINA_UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://finance.sina.com.cn/",
+}
+
+
+def _ssl_ctx(level=1):
+    """放行弱证书的 SSL 上下文（新浪部分站点证书密钥过短，OpenSSL 3 默认拒绝）"""
+    import ssl
+    c = ssl.create_default_context()
+    try:
+        c.set_ciphers(f"DEFAULT@SECLEVEL={level}")
+    except Exception:
+        pass
+    return c
+
+
+def _etf_names_from_sina():
+    """备用源：新浪 json_v2 接口，返回 {代码: 名称}"""
+    url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           "Market_Center.getHQNodeData?page=1&num=5000&sort=symbol&asc=1"
+           "&node=etf_hq_fund&symbol=&_s_r_a=page")
+    for verify in (True, _ssl_ctx(1), False):
+        try:
+            r = requests.get(url, headers=_SINA_UA, timeout=10, verify=verify)
+            r.raise_for_status()
+            rows = r.json()
+            if not isinstance(rows, list):
+                continue
+            out = {}
+            for it in rows:
+                code = str(it.get("code") or "").strip()
+                name = str(it.get("name") or "").strip()
+                if re.match(r"^\d{6}$", code) and name:
+                    out[code] = name
+            if out:
+                return out
+        except Exception:
+            continue
+    return {}
+
+
+def get_all_etf_names():
+    """获取所有ETF代码->名称映射
+
+    主源 akshare(fund_etf_category_sina)，偶发 SSL/网络错误时重试 1 次；
+    仍失败退回新浪 json_v2 接口。全失败返回 {}（行情抓取不受影响，只是缺名称）。
+    """
+    for i in range(2):
+        try:
+            df = ak.fund_etf_category_sina(symbol="ETF基金")
+            if df is not None and not df.empty:
+                # 去掉 sh/sz 前缀，只保留6位数字代码
+                df["代码"] = (df["代码"].astype(str)
+                              .str.replace("sh", "", regex=False)
+                              .str.replace("sz", "", regex=False))
+                df = df[df["代码"].str.match(r"^\d{6}$", na=False)]
+                if not df.empty:
+                    return dict(zip(df["代码"], df["名称"]))
+        except Exception as e:
+            print(f"  [警告] akshare 取名称失败（第{i + 1}/2 次）: {e}")
+            time.sleep(1)
+    names = _etf_names_from_sina()
+    if names:
+        print(f"  [提示] 主源失败，已用备用源取到 {len(names)} 个名称")
+    else:
+        print("  [警告] 获取ETF名称失败：主源与备用源均不可用（行情不受影响）")
+    return names
+
+
+
+def fetch_sina_raw(symbol):
+    """新浪获取不复权数据"""
+    if symbol.startswith(("5", "6", "9")):
+        sina_symbol = "sh" + symbol
+    else:
+        sina_symbol = "sz" + symbol
+
+    df = ak.fund_etf_hist_sina(symbol=sina_symbol)
+    if df.empty:
+        return None
+
+    df = df.rename(columns={
+        "date": "日期",
+        "open": "开盘",
+        "high": "最高",
+        "low": "最低",
+        "close": "收盘",
+        "volume": "成交量",
+    })
+    df = df[["日期", "开盘", "最高", "最低", "收盘", "成交量"]].copy()
+    df["日期"] = pd.to_datetime(df["日期"])
+    return df
+
+
+def fetch_sina(symbol):
+    """
+    新浪抓取 + 后复权处理
+    返回: (hfq_df, adjusted_flag)
+      hfq_df 含额外列 "原始收盘"
+    """
+    df = fetch_sina_raw(symbol)
+    if df is None or df.empty:
+        return None, False
+
+    try:
+        factors = get_sina_adjust_factors(symbol, kind="hfq")
+        if factors:
+            hfq_df = apply_adjustment(df, factors, kind="hfq")
+            hfq_df["原始收盘"] = df["收盘"].values
+            return hfq_df, True
+    except Exception:
+        pass
+
+    df["原始收盘"] = df["收盘"]
+    return df, False
+
+
+def fetch_with_retry(symbol, max_retries=None):
+    if max_retries is None:
+        max_retries = cfg.MAX_RETRIES
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            df, adjusted = fetch_sina(symbol)
+            if df is not None and not df.empty:
+                return df, adjusted
+        except Exception:
+            pass
+        if attempt < max_retries:
+            time.sleep(random.uniform(0, 3))
+    return None, False
+
+
+def _csv_last_date_str(path):
+    """读取 CSV 末行或最大日期（YYYYMMDD），失败返回空串"""
+    try:
+        df = pd.read_csv(path, usecols=["日期"])
+        if not df.empty:
+            return pd.to_datetime(df["日期"]).max().strftime("%Y%m%d")
+    except Exception:
+        pass
+    return ""
+
+
+def find_etf_files(symbol):
+    """查找同代码的全部本地 CSV（按日期+mtime 降序；精确前缀防 510 命中 510300）"""
+    if not os.path.exists(cfg.ETF_DATA_DIR):
+        return []
+    prefix = f"{symbol}_"
+    exact = f"{symbol}.csv"
+    matched = [
+        os.path.join(cfg.ETF_DATA_DIR, f)
+        for f in os.listdir(cfg.ETF_DATA_DIR)
+        if f.endswith(".csv") and (f.startswith(prefix) or f == exact)
+    ]
+    if len(matched) > 1:
+        matched.sort(key=lambda p: (_csv_last_date_str(p), os.path.getmtime(p)), reverse=True)
+    return matched
+
+
+def save_etf_data(symbol, df, name=None, adjusted=False):
+    """保存 ETF 数据到 CSV，并清理同代码改名遗留的旧 CSV"""
+    if name is None:
+        name = symbol
+    name = re.sub(r'[\\/*?:"<>|]', "", name)
+    filename = f"{symbol}_{name}.csv"
+
+    df = df.copy()
+    df["复权"] = "hfq" if adjusted else "none"
+
+    os.makedirs(cfg.ETF_DATA_DIR, exist_ok=True)
+    file_path = os.path.join(cfg.ETF_DATA_DIR, filename)
+    tmp_path = file_path + ".tmp"
+
+    try:
+        df.to_csv(tmp_path, index=False, encoding="utf-8-sig")
+        os.replace(tmp_path, file_path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        print(f"  [保存失败] {filename}: {e}")
+        raise
+
+    # 清理同代码不同名称的旧 CSV（防止 ETF 改名后残留旧数据）
+    target_abs = os.path.abspath(file_path)
+    for old_path in find_etf_files(symbol):
+        if os.path.abspath(old_path) != target_abs:
+            try:
+                os.remove(old_path)
+            except Exception:
+                pass
+
+    return file_path
+
+
+
+def get_dynamic_etf_list(top_n=None, use_cache=True):
+    """
+    动态获取当日成交额前N的ETF（用新浪实时行情）
+    数据来源：fund_etf_category_sina
+    """
+    if top_n is None:
+        top_n = cfg.DYNAMIC_ETF_COUNT
+
+    today = datetime.date.today().strftime("%Y%m%d")
+    os.makedirs(cfg.CACHE_DIR, exist_ok=True)
+    cache_file = os.path.join(cfg.CACHE_DIR, f"etf_list_{today}.json")
+
+    # 尝试缓存
+    if use_cache and os.path.exists(cache_file):
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            codes = [c for c in data.get("codes", []) if not str(c).startswith(("511", "15900"))]
+            if len(codes) >= 50 and (data.get("full") or len(codes) >= top_n):   # POOL300：旧缓存不够 top_n 就重抓
+                print(f"  [数据来源] 当日缓存（{min(len(codes), top_n)} 只）")
+                return codes[:top_n]
+        except Exception:
+            pass
+
+    # 从新浪获取实时行情
+    try:
+        df = ak.fund_etf_category_sina(symbol="ETF基金")
+        if df is None or df.empty:
+            raise ValueError("新浪返回空数据")
+
+        # 清理代码：去掉 sh/sz 前缀
+        df["代码"] = df["代码"].astype(str).str.replace("sh", "", regex=False).str.replace("sz", "", regex=False)
+
+        # 排除债券与货币/现金类 ETF（名称含"债/货币/现金"或代码 511/15900 开头）
+        df = df[~df["名称"].str.contains("债|货币|现金", na=False)].copy()
+        df = df[~df["代码"].str.startswith(("511", "15900"), na=False)].copy()
+
+        # 按成交额降序
+        df["成交额"] = pd.to_numeric(df["成交额"], errors="coerce").fillna(0)
+        df = df.sort_values("成交额", ascending=False)
+
+        # 只保留6位数字代码
+        df = df[df["代码"].str.match(r"^\d{6}$", na=False)]
+
+        full = df["代码"].tolist()             # POOL300：缓存完整排名
+        codes = full[:top_n]
+
+        if len(codes) >= 50:
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"date": today, "codes": full, "full": True}, f, ensure_ascii=False)
+            print(f"  [数据来源] 新浪实时行情前 {len(codes)} 只")
+            return codes
+        else:
+            print(f"  [数据来源] 新浪只返回 {len(codes)} 只，改用配置列表")
+    except Exception as e:
+        print(f"  [数据来源] 新浪失败（{e}），改用配置列表")
+
+    # 回退到配置列表
+    fallback = cfg.ETF_LIST[:top_n]
+    print(f"  [数据来源] 配置列表（{len(fallback)} 只）")
+    return fallback
+
+
+
+def clean_data(df):
+    """严格清洗 + 断崖修正"""
+    if df is None or df.empty:
+        return None
+
+    required = ["日期", "开盘", "最高", "最低", "收盘", "成交量"]
+    if not all(col in df.columns for col in required):
+        return None
+
+    df = df.copy()
+    df["日期"] = pd.to_datetime(df["日期"].astype(str).str[:10], errors="coerce")
+    df = df.dropna(subset=["日期"]).copy()
+    if df.empty:
+        return None
+
+    df = df.drop_duplicates(subset="日期", keep="last")
+    df = df.sort_values("日期").reset_index(drop=True)
+
+    if df[required].isnull().any().any():
+        return None
+
+    price_cols = ["开盘", "最高", "最低", "收盘"]
+    if (df[price_cols] <= 0).any().any():
+        return None
+
+    # ===== 先修正断崖（在长度检查之前）=====
+    df = fix_breaks(df)
+
+    # ===== 异常涨跌剔除（只检查相邻交易日，间隔<=7天）=====
+    for _ in range(50):
+        ret = df["收盘"].pct_change()
+        gap = df["日期"].diff().dt.days
+        mask = (ret.abs() > cfg.MAX_DAILY_RETURN) & (gap <= 7)
+        if not mask.any():
+            break
+        df = df[~mask].reset_index(drop=True)
+
+    # ===== 数据量检查（放最后）=====
+    if len(df) < cfg.MIN_TRADING_DAYS:
+        return None
+
+    # 日期连续性
+    date_diffs = df["日期"].diff().dt.days
+    large_gaps = (date_diffs > cfg.MAX_GAP_DAYS).sum()
+    if large_gaps / len(df) > cfg.MAX_GAP_RATIO:
+        return None
+
+    # 最后日期
+    last_date = df["日期"].iloc[-1]
+    days_since = (pd.Timestamp.now().normalize() - last_date).days
+    if days_since > cfg.MAX_LAST_DAYS:
+        return None
+
+    # 按 START_DATE 截取
+    start_dt = pd.to_datetime(cfg.START_DATE)
+    df = df[df["日期"] >= start_dt].reset_index(drop=True)
+
+    return df
+
+
+
+def get_local_latest_date(symbol):
+    for path in find_etf_files(symbol):
+        d = _csv_last_date_str(path)
+        if d:
+            return d
+    return None
+
+
+def load_local_data(symbol):
+    for path in find_etf_files(symbol):
+        try:
+            return pd.read_csv(path)
+        except Exception:
+            pass
+    return None
+
+
+def load_all_clean():
+    """加载所有本地数据并清洗，返回 {代码: DataFrame}（同代码多份取末行最新者）"""
+    result = {}
+    if not os.path.exists(cfg.ETF_DATA_DIR):
+        return result
+    for f in sorted(os.listdir(cfg.ETF_DATA_DIR)):
+        if not f.endswith(".csv"):
+            continue
+        code = f[:-4].split("_")[0]
+        path = os.path.join(cfg.ETF_DATA_DIR, f)
+        try:
+            df = pd.read_csv(path)
+            df = clean_data(df)
+            if df is None or df.empty:
+                continue
+            prev = result.get(code)
+            if prev is None or (df["日期"].iloc[-1], len(df)) > (prev["日期"].iloc[-1], len(prev)):
+                result[code] = df
+        except Exception:
+            pass
+    return result
+
+
+def refresh_all_local():
+    """
+    重新清洗所有本地数据
+    合格 → 保存清洗后（标记 ok）
+    不合格 → 至少修正断崖，保存原始（标记 raw）
+    """
+    import pandas as _pd
+    if not os.path.exists(cfg.ETF_DATA_DIR):
+        return 0, 0, 0, []
+
+    files = [f for f in os.listdir(cfg.ETF_DATA_DIR) if f.endswith(".csv")]
+    total = len(files)
+    ok = 0
+    removed_rows = 0
+    bad = []
+
+    for f in files:
+        path = os.path.join(cfg.ETF_DATA_DIR, f)
+        code = f.split("_")[0]
+        try:
+            df = _pd.read_csv(path)
+            original_len = len(df)
+
+            adj_value = None
+            if "复权" in df.columns and len(df) > 0:
+                adj_value = df["复权"].iloc[-1]
+
+            cleaned = clean_data(df)
+            if cleaned is not None:
+                # 合格 → 保存清洗后
+                if adj_value is not None:
+                    cleaned["复权"] = adj_value
+                cleaned["清洗"] = "ok"
+                removed = original_len - len(cleaned)
+                removed_rows += removed
+
+                tmp = path + ".tmp"
+                cleaned.to_csv(tmp, index=False, encoding="utf-8-sig")
+                os.replace(tmp, path)
+                ok += 1
+            else:
+                # 不合格 → 至少修正断崖后保存为 raw
+                df2 = df.copy()
+                df2["日期"] = _pd.to_datetime(df2["日期"].astype(str).str[:10], errors="coerce")
+                df2 = df2.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+                df2 = fix_breaks(df2)
+                df2["日期"] = df2["日期"].dt.strftime("%Y-%m-%d")
+                if adj_value is not None:
+                    df2["复权"] = adj_value
+                df2["清洗"] = "raw"
+
+                tmp = path + ".tmp"
+                df2.to_csv(tmp, index=False, encoding="utf-8-sig")
+                os.replace(tmp, path)
+                bad.append(code)
+        except Exception:
+            bad.append(code)
+
+    return total, ok, removed_rows, bad
+
+
+
+def fix_breaks(df, threshold_low=0.6, threshold_high=1.6):
+    """
+    修正前复权数据的断崖（份额折算/分红造成）
+    不管间隔多少天，都按价格比值异常处理
+    """
+    if df is None or df.empty:
+        return df
+
+    df = df.copy()
+    df["日期"] = pd.to_datetime(df["日期"])
+    df = df.sort_values("日期").reset_index(drop=True)
+
+    price_cols = ["开盘", "最高", "最低", "收盘"]
+    fixed_count = 0
+
+    for _ in range(50):
+        ratio = df["收盘"] / df["收盘"].shift(1)
+        mask = (ratio < threshold_low) | (ratio > threshold_high)
+        if not mask.any():
+            break
+
+        idx = df[mask].index[-1]
+        factor = df["收盘"].iloc[idx] / df["收盘"].iloc[idx - 1]
+
+        # 断崖前的所有 OHLC 乘以 factor（让整段连续）
+        for col in price_cols:
+            df.loc[:idx - 1, col] = df.loc[:idx - 1, col] * factor
+        if "原始收盘" in df.columns:
+            df.loc[:idx - 1, "原始收盘"] = df.loc[:idx - 1, "原始收盘"] * factor
+
+        fixed_count += 1
+
+    return df
+
+
+
+
+
+def to_qfq(hfq_df):
+    """后复权转前复权"""
+    if hfq_df is None or hfq_df.empty:
+        return hfq_df
+    if "原始收盘" not in hfq_df.columns:
+        return hfq_df
+
+    latest_hfq = hfq_df["收盘"].iloc[-1]
+    latest_raw = hfq_df["原始收盘"].iloc[-1]
+    if latest_hfq <= 0 or latest_raw <= 0:
+        return hfq_df
+    offset = latest_hfq - latest_raw          # 累计分红总额（元），加法口径
+
+    qfq_df = hfq_df.copy()
+    for col in ["开盘", "最高", "最低", "收盘"]:
+        qfq_df[col] = hfq_df[col] - offset
+    return qfq_df
+
+
+def get_qfq_display(symbol, hfq_df):
+    """
+    获取展示用前复权数据（缓存优先，但缓存过期则重算）
+    缓存过期判断：hfq 最后日期 > 缓存最后日期
+    """
+    cache_dir = os.path.join(cfg.CACHE_DIR, "qfq")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_file = os.path.join(cache_dir, f"{symbol}.csv")
+
+    # hfq 最新日期
+    hfq_last = None
+    if hfq_df is not None and not hfq_df.empty:
+        hfq_last = str(hfq_df["日期"].iloc[-1])[:10]
+
+    # 尝试读缓存
+    if os.path.exists(cache_file):
+        try:
+            cached = pd.read_csv(cache_file)
+            cache_last = str(cached["日期"].iloc[-1])[:10] if not cached.empty else None
+            # 缓存比 hfq 新（或一样）→ 用缓存
+            if cache_last and hfq_last and cache_last >= hfq_last:
+                return cached
+            # 否则缓存过期，重算
+        except Exception:
+            pass
+
+    # 重算
+    qfq_df = to_qfq(hfq_df)
+    try:
+        qfq_df.to_csv(cache_file, index=False, encoding="utf-8-sig")
+    except Exception:
+        pass
+    return qfq_df
+
+
+
+def clean_qfq_cache(keep_codes):
+    """清理不在推送列表的前复权缓存"""
+    cache_dir = os.path.join(cfg.CACHE_DIR, "qfq")
+    if not os.path.exists(cache_dir):
+        return
+    for f in os.listdir(cache_dir):
+        if not f.endswith(".csv"):
+            continue
+        code = f.replace(".csv", "")
+        if code not in keep_codes:
+            try:
+                os.remove(os.path.join(cache_dir, f))
+            except Exception:
+                pass

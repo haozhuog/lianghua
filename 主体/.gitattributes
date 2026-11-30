@@ -1,0 +1,10 @@
+# Windows 批处理必须是 CRLF，否则 cmd 解析会出问题
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# Linux 脚本保留 LF
+*.sh text eol=lf
+# 二进制/数据不要做换行转换
+*.csv -text
+*.json -text
+*.png binary
+*.pyc binary

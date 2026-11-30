@@ -1,0 +1,26 @@
+归档/临时产物/
+*.bak.*
+data/cache/etf_list_*.json
+data/cache/history_*.json
+data/cache/last_push.json
+data/cache/qfq/
+data/cache/ui_state.json
+data/ETF/
+.DS_Store
+env/
+*.log
+logs/
+project_health.txt
+project_report.txt
+*.pyc
+__pycache__/
+*.pyo
+*.tar.gz
+.venv/
+venv/
+main_body/config/secret.json
+# 备份与安装包：属于项目，但体积大，不进版本库
+备份/
+安装包/
+# 旧 git 仓库留档（损坏对象，仅备查）
+归档/旧git_*/

@@ -1,0 +1,22 @@
+接一个量化项目，在 Ubuntu 虚拟机里（Ubuntu 24.04.4 LTS，用户名 vboxuser，主机名 Ubuntu）：
+
+接入：宿主机执行 ssh -i ~/.ssh/quant_vm -p 2222 vboxuser@127.0.0.1
+项目根：/home/vboxuser/Desktop/py_envs
+解释器：venv/bin/python（Python 3.12.3，必须用它）
+
+进去第一件事：读 /home/vboxuser/Desktop/py_envs/AI/AI交接说明.md
+那是完整交接文档（用户偏好、环境限制、项目结构、待办、变更记录）。读完再动手。
+
+三条铁律：
+1. 改任何文件之前先建快照并写备注：
+   cd /home/vboxuser/Desktop/py_envs && venv/bin/python 操控面板/备份面板.py --backup "改X前"
+2. 不要把项目复制到别处去处理，全部在 /home/vboxuser/Desktop/py_envs 内完成。
+3. 钱和凭据（CAPITAL、PUSHPLUS_TOKEN）不擅自改，要改先问。
+
+已知限制：
+- git 可用（2.43.0），python3-tk 已装（import tkinter 正常），rsync/diff/patch/nano 都有。
+- GUI 需要图形会话：VM 若用 headless 启动则 DISPLAY 为空，面板起不来；要开窗用
+  VBoxManage startvm Ubuntu --type gui 或直接在 VirtualBox 窗口里打开。
+- 面板统一走 ./启动-分析面板.sh（venv + MPLCONFIGDIR + extralibs），别裸跑。
+- 历史背景：2026-11-22 曾搬到 Linux Mint 笔记本（/home/cc/量化），2026-11-24 已迁回本虚拟机，
+  Mint 那套路径全部失效；旧项目备份在 /home/vboxuser/py_envs_old_20261124。

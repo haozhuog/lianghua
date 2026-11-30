@@ -1,0 +1,9 @@
+# Repo-wide safeguards (主体/.gitignore also applies under 主体/)
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tar.gz
+*.bak.*
+**/secret.json

@@ -1,0 +1,74 @@
+"""
+历史推荐记录 - 按策略分开存储
+每个策略一个文件：history_策略名.json
+
+口径说明（2026-11-24 修 Q-10）
+- 「最近 N 天」按**已记录的历史日期**回溯，不再按自然日：
+  原来用 datetime.timedelta(days=i) 逐日历日查表，遇到周末/长假必然落空，
+  导致观察池（依靠"近 5 天重复出现"判定）在假期后长期为 0 只。
+- 保留天数由 KEEP_RECENT_DAYS（默认 10，喂观察池）与 KEEP_MAX_DAYS（默认 120，
+  留作前向验证样本）共同约束：最近 KEEP_RECENT_DAYS 条一定保留，其余最多再留到 KEEP_MAX_DAYS 条。
+"""
+import os
+import json
+import datetime
+from config import settings as cfg
+
+KEEP_RECENT_DAYS = 10     # 观察池只需要近几天，这部分必须完整保留
+KEEP_MAX_DAYS = 120       # 额外保留上限，供前向验证/回溯统计使用
+
+
+def get_history_file(strategy_name):
+    os.makedirs(cfg.CACHE_DIR, exist_ok=True)
+    safe_name = strategy_name.replace("/", "_").replace("\\", "_")
+    return os.path.join(cfg.CACHE_DIR, f"history_{safe_name}.json")
+
+
+def load_history(strategy_name):
+    path = get_history_file(strategy_name)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_history(strategy_name, history):
+    path = get_history_file(strategy_name)
+    sorted_dates = sorted(history.keys(), reverse=True)
+    # 近 KEEP_RECENT_DAYS 条一定保留（观察池要用），其余最多留到 KEEP_MAX_DAYS 条
+    keep = sorted_dates[:max(KEEP_RECENT_DAYS, KEEP_MAX_DAYS)]
+    history = {d: history[d] for d in keep}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def record_today(strategy_name, codes):
+    """记录今天的推荐"""
+    today = datetime.date.today().strftime("%Y-%m-%d")
+    history = load_history(strategy_name)
+    history[today] = list(codes)
+    save_history(strategy_name, history)
+
+
+def recent_dates(history, days=5, exclude_today=True):
+    """按已记录的日期倒序取最近 days 个交易日（跳过周末/长假空档）"""
+    today = datetime.date.today().strftime("%Y-%m-%d")
+    dates = sorted(history.keys(), reverse=True)
+    if exclude_today:
+        dates = [d for d in dates if d != today]
+    return dates[:max(0, days)]
+
+
+def get_recent_codes(strategy_name, days=5, exclude_today=True):
+    """过去 N 个**有记录的交易日**推荐过的所有代码（不是 N 个自然日）"""
+    history = load_history(strategy_name)
+    recent = set()
+    for d in recent_dates(history, days=days, exclude_today=exclude_today):
+        recent.update(history.get(d) or [])
+    return recent

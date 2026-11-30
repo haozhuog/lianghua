@@ -1,0 +1,44 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "分析面板 (Tkinter)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/操控面板/分析面板.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "${workspaceFolder}/../VSCode启动/runtime/python/python.exe",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder};${workspaceFolder}/main_body",
+        "MPLCONFIGDIR": "${workspaceFolder}/data/cache/mpl"
+      }
+    },
+    {
+      "name": "备份面板",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/操控面板/备份面板.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "${workspaceFolder}/../VSCode启动/runtime/python/python.exe",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder};${workspaceFolder}/main_body",
+        "MPLCONFIGDIR": "${workspaceFolder}/data/cache/mpl"
+      }
+    },
+    {
+      "name": "主流程 main.py",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main_body/main.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "${workspaceFolder}/../VSCode启动/runtime/python/python.exe",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder};${workspaceFolder}/main_body",
+        "MPLCONFIGDIR": "${workspaceFolder}/data/cache/mpl"
+      }
+    }
+  ]
+}

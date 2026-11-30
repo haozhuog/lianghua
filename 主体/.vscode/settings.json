@@ -1,0 +1,14 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/../VSCode启动/runtime/python/python.exe",
+  "python.terminal.activateEnvironment": false,
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/main_body",
+    "${workspaceFolder}/操控面板"
+  ],
+  "terminal.integrated.env.windows": {
+    "PYTHONPATH": "${workspaceFolder};${workspaceFolder}/main_body",
+    "MPLCONFIGDIR": "${workspaceFolder}/data/cache/mpl"
+  },
+  "files.encoding": "utf8",
+  "files.autoGuessEncoding": true
+}
