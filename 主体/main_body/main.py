@@ -67,9 +67,9 @@ def update_data():
 
     # ===== 1. 动态获取前N =====
     print(f"正在获取当日成交额前{cfg.DYNAMIC_ETF_COUNT}...")
-    target_list = dp.get_dynamic_etf_list()
+    target_list, list_source = dp.get_dynamic_etf_list(return_source=True)
     target_set = set(target_list)
-    print(f"目标池: {len(target_list)} 只\n")
+    print(f"目标池: {len(target_list)} 只（来源: {list_source}）\n")
 
     # ===== 2. 扫描本地库 =====
     local_codes = get_local_codes()
@@ -103,11 +103,16 @@ def update_data():
     print(f"  保留已最新: {skip_count} 只")
     print(f"  保留需更新: {len(to_update)} 只")
     print(f"  新增(需抓取): {len(to_fetch_new)} 只")
-    print(f"  删除(不在前{cfg.DYNAMIC_ETF_COUNT}): {len(to_delete)} 只")
+    # 回退到配置列表只说明接口抖动，不代表排名真的变了：这种情况一律不删
+    safe_to_prune = list_source != "fallback"
+    if safe_to_prune:
+        print(f"  删除(不在前{cfg.DYNAMIC_ETF_COUNT}): {len(to_delete)} 只")
+    else:
+        print(f"  删除: 0 只（目标池来自配置列表回退，跳过删除 {len(to_delete)} 只）")
     print()
 
     # ===== 5. 删除 =====
-    if to_delete:
+    if to_delete and safe_to_prune:
         print(f"正在删除 {len(to_delete)} 只不在前{cfg.DYNAMIC_ETF_COUNT}的ETF...")
         deleted = 0
         for code in to_delete:
@@ -124,6 +129,8 @@ def update_data():
             if removed_any:
                 deleted += 1
         print(f"✅ 已删除 {deleted} 只\n")
+    elif to_delete:
+        print(f"⚠️ 已跳过删除 {len(to_delete)} 只：目标池是配置列表回退，不代表真实排名\n")
 
     # ===== 6. 名称映射 =====
     print("正在获取 ETF 名称...")

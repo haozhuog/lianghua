@@ -65,15 +65,28 @@ def _row(f, day, df):
     if min(o, pc, c, h, l) <= 0 or v <= 0:
         return None, "停牌或无成交"
     last = df.iloc[-1]
-    rc = last.get("原始收盘")
-    rc = float(rc) if pd.notna(rc) and float(rc) > 0 else float(last["收盘"])
+    close_last = float(last["收盘"])
+    is_hfq = "复权" in df.columns and str(last.get("复权")) == "hfq"
+    rc = None
+    if "原始收盘" in df.columns:
+        v = last.get("原始收盘")
+        try:
+            v = float(v) if pd.notna(v) else 0.0
+            rc = v if v > 0 else None
+        except (TypeError, ValueError):
+            rc = None
+    if rc is None:
+        if is_hfq:
+            # 后复权文件缺 原始收盘 就算不出 offset，硬写会把今天的裸价当成 hfq 价，
+            # 污染整条复权链（下次 append 会拿错昨收）。宁可今天不补。
+            return None, "后复权文件缺 原始收盘，无法还原今日裸价"
+        rc = close_last
     if abs(pc / rc - 1) > TOL:
         return None, f"昨收对不上：昨收 {pc} ≠ 本地 {str(last['日期'])[:10]} 原始收盘 {rc}"
     # 本地库是「加法后复权」：hfq = 原始价 + 累计分红(u)。
     # 所以当天三价必须用**加法偏移**（与新抓数据 apply_adjustment 的 hfq 分支一致），
     # 不能乘系数——乘法会把高分红 ETF 的日内振幅/ATR 按分红比例放大（Q-02，2026-11-24 修）。
-    close_last = float(last["收盘"])
-    if "复权" in df.columns and str(last.get("复权")) == "hfq":
+    if is_hfq:
         offset = close_last - rc
         new = {"日期": day, "开盘": round(o + offset, 6), "最高": round(h + offset, 6),
                "最低": round(l + offset, 6), "收盘": round(c + offset, 6), "成交量": int(v)}

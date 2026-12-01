@@ -34,3 +34,9 @@ typing_extensions==4.16.0
 urllib3==2.7.0
 webencodings==0.6.1
 xlrd==2.0.2
+# ---- 桌面版（Web UI）----
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+pywebview==6.2.1
+# ---- 打包（仅构建机需要）----
+pyinstaller>=6.10

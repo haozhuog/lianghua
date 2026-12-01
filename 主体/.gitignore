@@ -5,6 +5,10 @@ data/cache/history_*.json
 data/cache/last_push.json
 data/cache/qfq/
 data/cache/ui_state.json
+# 台账：真实交易/信号记录，只留本地
+data/ledger/
+data/holdings/
+data/cache/forward_records.json
 data/ETF/
 .DS_Store
 env/
@@ -24,3 +28,13 @@ main_body/config/secret.json
 安装包/
 # 旧 git 仓库留档（损坏对象，仅备查）
 归档/旧git_*/
+
+# ---- 桌面版（Web UI + PyInstaller）----
+# 用户配置 / 凭据：只留本地
+config/app_config.json
+config/secret.json
+web/node_modules/
+.pytest_cache/
+# PyInstaller 输出（根目录下的 build/ dist/；web/dist 是提交的前端产物，不在此列）
+/build/
+/dist/

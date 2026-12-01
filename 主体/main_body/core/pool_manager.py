@@ -7,9 +7,6 @@
   推荐池（全新）= 6 - 观察池数量
   两者加起来最多 6 只
 """
-from core import signal_history as sh
-
-
 # 同类关键词（名称里含这些词的，视为同一类，只保留一个）
 # 相似板块关键词表（用于 dedup_similar 去重）
 # 维护约定（2026-11-25 修 Q-11）：
@@ -29,6 +26,10 @@ SIMILAR_KEYWORDS = [
     "房地产", "农业", "养殖", "食品", "游戏", "影视",
 ]
 
+# 同义词归并：名称命中"券商"和"证券"应视为同一类，否则两只同板块 ETF
+# 仍会同时进池（表里并列写全只是列出，不会自动归并）。
+KEYWORD_ALIASES = {"券商": "证券", "医药": "医疗"}
+
 
 def _get_name_keyword(name):
     """从名称里提取同类关键词"""
@@ -36,7 +37,7 @@ def _get_name_keyword(name):
         return None
     for kw in SIMILAR_KEYWORDS:
         if kw in name:
-            return kw
+            return KEYWORD_ALIASES.get(kw, kw)
     return None
 
 
@@ -73,10 +74,16 @@ def split_pools(results, strategy_name, recent_days=5,
 
     返回:
         (watch_pool, rec_pool)
+
+    注意：
+        本函数**只读**历史，不再写盘。以前它内部顺手 record_today，导致面板刷新、
+        回测、调试都会污染观察池历史（清单 Q-10 的误写就是这么来的）。
+        需要落盘时由调用方显式调 signal_history.record_today(...)。
     """
     if exclude_codes is None:
         exclude_codes = set()
 
+    from core import signal_history as sh
     recent_codes = sh.get_recent_codes(strategy_name, days=recent_days)
 
     watch = []
@@ -100,13 +107,9 @@ def split_pools(results, strategy_name, recent_days=5,
         if len(rec) >= rec_target:
             break
         code = r["code"]
-        if code in used or code in exclude_codes:
+        if code in used or code in exclude_codes or code in recent_codes:
             continue
         rec.append(r)
         used.add(code)
-
-    # 记录今天的推荐（观察池 + 推荐池）
-    today_codes = [r["code"] for r in watch] + [r["code"] for r in rec]
-    sh.record_today(strategy_name, today_codes)
 
     return watch, rec

@@ -2,9 +2,9 @@
 盯盘 CLI（独立脚本；面板里也能当模块调 watcher.loop）
 
 用法
-  venv/bin/python tools/watch_alert.py --code 159205 --stop 1.244 --target 1.401 --once
-  venv/bin/python tools/watch_alert.py --code 159205 --stop 1.244 --target 1.401 --loop
-  venv/bin/python tools/watch_alert.py --code 159205 --once --no-push
+  启动.bat tools/watch_alert.py --code 159205 --stop 1.244 --target 1.401 --once
+  启动.bat tools/watch_alert.py --code 159205 --stop 1.244 --target 1.401 --loop
+  启动.bat tools/watch_alert.py --code 159205 --once --no-push
 
 --stop / --target 不填就只按分时均价 / 开盘30分钟区间 / 量能判断
 缓存：data/cache/minute/{code}_5m.csv（只留最近 2 个交易日）

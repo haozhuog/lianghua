@@ -258,7 +258,7 @@ def _card_html(s, is_watch, show_kline=True, compact=False):
                  f'条件 {s.get("satisfied", 0)}/{s.get("cond_total", 7)}<br>'
                  f'风险 {_esc(s.get("risk_level", "?"))}　买点评分 {buy_txt}</p>')
     if s.get("extra_info"):
-        h.append(f'<p style="color:#ffcc00;font-size:12px;">{s["extra_info"]}</p>')
+        h.append(f'<p style="color:#ffcc00;font-size:12px;">{_esc(s["extra_info"])}</p>')
     if show_kline and s.get("kline"):
         h.append(s["kline"])
     d = _buy_detail_str(s.get("buy_detail"))
@@ -309,7 +309,14 @@ def build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_sc
         html = _build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_score, False)
     print("[push] html=%d chars, svg=%d, limit=%d" % (len(html), html.count("<svg"), PUSH_MAX_CHARS))
     if len(html) > PUSH_MAX_CHARS:
-        html = html[:PUSH_MAX_CHARS]
+        # 别在标签中间硬切：退到最近一个闭合标签，再补上外层 div
+        cut = html.rfind("</", 0, PUSH_MAX_CHARS)
+        if cut > 0:
+            end = html.find(">", cut)
+            cut = end + 1 if end > 0 else PUSH_MAX_CHARS
+        else:
+            cut = PUSH_MAX_CHARS
+        html = html[:cut] + "</div>"
     return html
 
 
@@ -419,6 +426,16 @@ def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
                 if isinstance(v, (str, int, float, bool, type(None))):
                     out[k] = v
                 elif isinstance(v, dict):
+                    try:
+                        if k == "hist_stats":
+                            # JSON 会把 int 键变成字符串，落盘前统一成 str，
+                            # 免得面板回读后 hist_stats[10] KeyError
+                            v = {str(kk): vv for kk, vv in v.items()}
+                        _json.dumps(v, ensure_ascii=False)
+                        out[k] = v
+                    except Exception:
+                        pass
+                elif isinstance(v, list):
                     try:
                         _json.dumps(v, ensure_ascii=False)
                         out[k] = v

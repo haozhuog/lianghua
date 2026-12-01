@@ -214,8 +214,10 @@ def fetch_with_retry(symbol, max_retries=None):
             df, adjusted = fetch_sina(symbol)
             if df is not None and not df.empty:
                 return df, adjusted
-        except Exception:
-            pass
+        except Exception as e:
+            # 只打印，不中断重试；原来 except: pass 会把网络/解析错误全吞掉，
+            # 抓取失败时只能看到"None"，没法判断是接口挂了还是代码错了。
+            print(f"  [抓取] {symbol} 第 {attempt}/{max_retries} 次失败: {e}")
         if attempt < max_retries:
             time.sleep(random.uniform(0, 3))
     return None, False
@@ -287,10 +289,13 @@ def save_etf_data(symbol, df, name=None, adjusted=False):
 
 
 
-def get_dynamic_etf_list(top_n=None, use_cache=True):
+def get_dynamic_etf_list(top_n=None, use_cache=True, return_source=False):
     """
     动态获取当日成交额前N的ETF（用新浪实时行情）
     数据来源：fund_etf_category_sina
+
+    return_source=True 时返回 (codes, source)，source ∈ {"cache","sina","fallback"}。
+    调用方据此判断能不能删本地文件：fallback 只代表接口抖动，不代表排名真的变了。
     """
     if top_n is None:
         top_n = cfg.DYNAMIC_ETF_COUNT
@@ -307,7 +312,7 @@ def get_dynamic_etf_list(top_n=None, use_cache=True):
             codes = [c for c in data.get("codes", []) if not str(c).startswith(("511", "15900"))]
             if len(codes) >= 50 and (data.get("full") or len(codes) >= top_n):   # POOL300：旧缓存不够 top_n 就重抓
                 print(f"  [数据来源] 当日缓存（{min(len(codes), top_n)} 只）")
-                return codes[:top_n]
+                return (codes[:top_n], "cache") if return_source else codes[:top_n]
         except Exception:
             pass
 
@@ -338,7 +343,7 @@ def get_dynamic_etf_list(top_n=None, use_cache=True):
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump({"date": today, "codes": full, "full": True}, f, ensure_ascii=False)
             print(f"  [数据来源] 新浪实时行情前 {len(codes)} 只")
-            return codes
+            return (codes, "sina") if return_source else codes
         else:
             print(f"  [数据来源] 新浪只返回 {len(codes)} 只，改用配置列表")
     except Exception as e:
@@ -347,7 +352,7 @@ def get_dynamic_etf_list(top_n=None, use_cache=True):
     # 回退到配置列表
     fallback = cfg.ETF_LIST[:top_n]
     print(f"  [数据来源] 配置列表（{len(fallback)} 只）")
-    return fallback
+    return (fallback, "fallback") if return_source else fallback
 
 
 

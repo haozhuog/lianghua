@@ -79,7 +79,7 @@ def main():
     total_size = sum(f["size"] for f in files)
 
     # ---------- 1. 顶层目录体积 ----------
-    print("\n【1】顶层目录体积（已排除 venv）")
+    print("\n【1】顶层目录体积（已排除 VSCode启动/runtime）")
     print(f"{'目录':<24}{'大小':>10}{'文件数':>10}")
     print("-" * 46)
     buckets = defaultdict(lambda: {"size": 0, "n": 0})
@@ -92,12 +92,12 @@ def main():
     print("-" * 46)
     print(f"{'合计':<24}{human(total_size):>10}{len(files):>10}")
 
-    # venv 单独提一句
-    venv = ROOT / "venv"
-    if venv.is_dir():
-        vs = sum(p.stat().st_size for p in venv.rglob("*") if p.is_file())
-        vn = sum(1 for p in venv.rglob("*") if p.is_file())
-        print(f"（另有 venv 虚拟环境: {human(vs)}, {vn} 个文件，已排除）")
+    # 便携运行环境单独提一句（2026-11-30 起没有 venv，改为 VSCode启动/runtime）
+    runtime = ROOT.parent / "VSCode启动" / "runtime"
+    if runtime.is_dir():
+        rs = sum(p.stat().st_size for p in runtime.rglob("*") if p.is_file())
+        rn = sum(1 for p in runtime.rglob("*") if p.is_file())
+        print(f"（另有便携运行环境 VSCode启动/runtime: {human(rs)}, {rn} 个文件，在 主体/ 之外）")
 
     # ---------- 2. 文件类型 ----------
     print("\n【2】文件类型分布")

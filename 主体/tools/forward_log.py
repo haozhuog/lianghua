@@ -1,11 +1,11 @@
 """
-前向验证记录 CLI
+前向验证记录 CLI —— 薄包装，实现见 main_body/core/forward_log.py（本文件只做 argparse + 转发）
 
-用法
-    venv/bin/python tools/forward_log.py --record     # 记录今天的出票（会离线跑一遍策略2）
-    venv/bin/python tools/forward_log.py --fill       # 回填 N 日收益与状态（读本地 CSV）
-    venv/bin/python tools/forward_log.py --stats      # 看统计
-    venv/bin/python tools/forward_log.py --fill --stats
+用法（在 主体\\零散文件\\ 下执行，路径相对 主体\\）
+    启动.bat tools/forward_log.py --record     # 记录今天的出票（会离线跑一遍策略2）
+    启动.bat tools/forward_log.py --fill       # 回填 N 日收益与状态（读本地 CSV）
+    启动.bat tools/forward_log.py --stats      # 看统计
+    启动.bat tools/forward_log.py --fill --stats
 """
 import argparse
 import os
@@ -36,7 +36,10 @@ def do_record():
     for r in results:
         r["_name"] = report.get_etf_name(r["code"])
     wr, rr = pool_manager.split_pools(results, "策略2", 5, 3, 6,
-                                      getattr(strategy2, "EXCLUDE_CODES", set()))
+                                      strategy2.EXCLUDE_CODES)
+    # split_pools 只读历史，观察池历史由调用方显式落盘
+    from core import signal_history as sh
+    sh.record_today("策略2", [r["code"] for r in wr] + [r["code"] for r in rr])
     n, msg = fl.record(wr, rr, data_dict)
     print("观察池 %d 只 / 推荐池 %d 只" % (len(wr), len(rr)))
     print(msg)

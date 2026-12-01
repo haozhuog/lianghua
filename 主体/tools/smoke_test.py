@@ -5,8 +5,8 @@ Smoke test（P1-3）
 最低限度检查，不追求覆盖率，**跑一遍 10 秒内**。
 
 用法
-    venv/bin/python tools/smoke_test.py
-    venv/bin/python tools/smoke_test.py -v     # 显示每项细节
+    启动.bat tools/smoke_test.py
+    启动.bat tools/smoke_test.py -v     # 显示每项细节
 
 检查项
   A. 全项目能编译
@@ -167,21 +167,30 @@ section("F. 持仓离场判定")
 try:
     from core import holdings as hd
     from core import data_processor as dp
+    import pandas as pd
     data = dp.load_all_clean()
     code = "560860" if "560860" in data else next(iter(data))
     df = data[code]
     dates = [str(x)[:10] for x in df["日期"]]
 
-    saved = {}
-    for p in (hd.FILE, hd.CLOSED):
-        if os.path.exists(p):
-            saved[p] = io.open(p, encoding="utf-8").read()
-            os.remove(p)
+    # 用临时台账，绝不碰真实持仓文件（旧版会先删再恢复，进程被杀就丢台账）
+    import tempfile
+    _tmp = tempfile.mkdtemp(prefix="smoke_holdings_")
+    hd.FILE = os.path.join(_tmp, "holdings.json")
+    hd.CLOSED = os.path.join(_tmp, "closed.json")
+
+    def _raw_px(df, i):
+        """取裸价收盘（与 buy_price / plan 同口径）"""
+        if "原始收盘" in df.columns:
+            v = pd.to_numeric(df["原始收盘"], errors="coerce").iloc[i]
+            if pd.notna(v) and v > 0:
+                return float(v)
+        return float(df["收盘"].iloc[i])
 
     try:
         # 情形1：刚买入
         i = len(dates) - 3
-        px = float(df["收盘"].iloc[i])
+        px = _raw_px(df, i)
         sh = int(3000 // (px * 100)) * 100
         hd.buy(code, px, sh, dates[i], "smoke-持有中")
         r = hd.check_one(code, hd.load_holdings()[code], data)
@@ -192,7 +201,7 @@ try:
 
         # 情形2：买入价虚高 → 必止损
         hd.sell(code, None, dates[i], "smoke")
-        px2 = float(df["收盘"].iloc[i]) * 1.10
+        px2 = _raw_px(df, i) * 1.10
         sh2 = int(3000 // (px2 * 100)) * 100
         hd.buy(code, px2, sh2, dates[i], "smoke-止损")
         r2 = hd.check_one(code, hd.load_holdings()[code], data)
@@ -202,7 +211,7 @@ try:
 
         # 情形3：目标价不变量——目标必须高于买入价，否则「到目标」永不成立
         hd.sell(code, None, dates[i], "smoke")
-        px3 = float(df["收盘"].iloc[i])
+        px3 = _raw_px(df, i)
         sh3 = int(3000 // (px3 * 100)) * 100
         hd.buy(code, px3, sh3, dates[i], "smoke-目标")
         r3 = hd.check_one(code, hd.load_holdings()[code], data)
@@ -215,7 +224,7 @@ try:
         hd.sell(code, None, dates[i], "smoke")
         if len(dates) > 15:
             i4 = len(dates) - 15
-            px4 = float(df["收盘"].iloc[i4])
+            px4 = _raw_px(df, i4)
             sh4 = int(3000 // (px4 * 100)) * 100
             hd.buy(code, px4, sh4, dates[i4], "smoke-超时")
             r4 = hd.check_one(code, hd.load_holdings()[code], data)
@@ -225,11 +234,8 @@ try:
         else:
             skip("情形4 超时", "数据不足 15 天")
     finally:
-        for p in (hd.FILE, hd.CLOSED):
-            if os.path.exists(p):
-                os.remove(p)
-        for p, content in saved.items():
-            io.open(p, "w", encoding="utf-8").write(content)
+        import shutil
+        shutil.rmtree(_tmp, ignore_errors=True)
 except Exception as e:
     bad("持仓离场判定", e)
     if VERBOSE:
@@ -239,10 +245,11 @@ except Exception as e:
 section("G. 前向记录")
 try:
     from core import forward_log as fl
-    saved = None
-    if os.path.exists(fl.FILE):
-        saved = io.open(fl.FILE, encoding="utf-8").read()
-        os.remove(fl.FILE)
+    # 用临时台账，不碰真实前向记录
+    import tempfile
+    _tmp = tempfile.mkdtemp(prefix="smoke_forward_")
+    fl.FILE = os.path.join(_tmp, "forward_records.json")
+    fl.LEGACY_FILE = os.path.join(_tmp, "nope.json")
     try:
         d = fl.load()
         assert d.get("signals") == {}, "空台账读取异常"
@@ -254,10 +261,8 @@ try:
         total, changed = fl.fill()
         ok("空台账 fill 不报错（%d 条，更新 %d）" % (total, changed))
     finally:
-        if os.path.exists(fl.FILE):
-            os.remove(fl.FILE)
-        if saved is not None:
-            io.open(fl.FILE, "w", encoding="utf-8").write(saved)
+        import shutil
+        shutil.rmtree(_tmp, ignore_errors=True)
 except Exception as e:
     bad("前向记录", e)
 

@@ -1,21 +1,21 @@
 """
-持仓台账 CLI
+持仓台账 CLI —— 薄包装，实现见 main_body/core/holdings.py（本文件只做 argparse + 转发）
 
-用法
+用法（在 主体\\零散文件\\ 下执行，路径相对 主体\\）
     # 列出并跑离场判定
-    venv/bin/python tools/holdings.py --check
+    启动.bat tools/holdings.py --check
 
     # 登记买入（价格、股数必填；日期默认今天）
-    venv/bin/python tools/holdings.py --buy 560860 1.110 100 --date 2026-11-24 --note 建仓
+    启动.bat tools/holdings.py --buy 560860 1.110 100 --date 2026-11-24 --note 建仓
 
     # 登记卖出
-    venv/bin/python tools/holdings.py --sell 560860 --price 1.160 --date 2026-11-26
+    启动.bat tools/holdings.py --sell 560860 --price 1.160 --date 2026-11-26
 
     # 只看台账，不算离场
-    venv/bin/python tools/holdings.py --list
+    启动.bat tools/holdings.py --list
 
     # 已平仓记录
-    venv/bin/python tools/holdings.py --closed
+    启动.bat tools/holdings.py --closed
 """
 import argparse
 import os

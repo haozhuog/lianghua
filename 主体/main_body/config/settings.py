@@ -4,10 +4,21 @@
 import os
 
 # ====== 路径 ======
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 根目录走 app_home()：环境变量 QUANT_HOME > 冻结 exe 所在目录 > 源码根（主体/）
+# 这样开发态与打包后的便携目录共用同一套相对结构（data/、归档/、config/）。
+try:
+    from config.app_paths import app_home, load_app_config, save_app_config
+except ImportError:  # 以顶层模块方式导入时（sys.path 指向 main_body/config）
+    from app_paths import app_home, load_app_config, save_app_config  # type: ignore
+
+BASE_DIR = app_home()
 DATA_DIR = os.path.join(BASE_DIR, "data")
 ETF_DATA_DIR = os.path.join(DATA_DIR, "ETF")
 CACHE_DIR = os.path.join(DATA_DIR, "cache")
+CONFIG_DIR = os.path.join(BASE_DIR, "config")
+ARCHIVE_DIR = os.path.join(BASE_DIR, "归档")
+BACKUP_DIR = os.path.join(ARCHIVE_DIR, "backup")
+_APP_CFG = load_app_config()
 
 # ====== 数据源 ======
 # 只用新浪（前复权因子接口）
@@ -81,5 +92,31 @@ FORCE_REFRESH_EVERY = 60
 #   原 token 已移入 secret.json，请勿再把它写回这里。
 PUSHPLUS_TOKEN = ""
 
-# ====== 资金（面板左列滚轮调整，单位：元；全仓一只）======
+# ====== 资金（面板左列滚轮调整 / Web 设置页，单位：元；全仓一只）======
+# 用户改过的值持久化在 <app_home>/config/app_config.json（不进版本库），此处仅为默认值。
 CAPITAL = 3000
+if _APP_CFG.get("capital"):
+    try:
+        CAPITAL = int(_APP_CFG["capital"])
+    except (TypeError, ValueError):
+        pass
+
+# ====== 桌面版默认值（可在 Web 设置页覆盖，持久化在 app_config.json）======
+DEFAULT_PORT = int(_APP_CFG.get("port") or 8765)
+DAILY_TIME = str(_APP_CFG.get("daily_time") or "15:40")
+
+
+def set_capital(value):
+    """更新回测资金并持久化；返回生效值。"""
+    global CAPITAL
+    CAPITAL = int(value)
+    save_app_config({"capital": CAPITAL})
+    return CAPITAL
+
+
+def set_daily_time(value):
+    """更新计划任务默认时间（HH:MM）并持久化。"""
+    global DAILY_TIME
+    DAILY_TIME = str(value)
+    save_app_config({"daily_time": DAILY_TIME})
+    return DAILY_TIME

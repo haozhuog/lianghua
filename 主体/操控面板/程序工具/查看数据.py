@@ -47,7 +47,8 @@ if __name__ == "__main__":
         input("\n按回车键关闭...")
         sys.exit()
 
-    stats = {"qfq": 0, "none": 0, "unknown": 0}
+    # save_etf_data 写入的标记是 "hfq"（后复权）/ "none"，不是 "qfq"
+    stats = {"hfq": 0, "none": 0, "unknown": 0}
     behind_list = []
 
     print(f"{'代码':<8} {'名称':<20} {'行数':<7} {'最后日期':<12} {'状态':<10} {'复权':<8}")
@@ -63,9 +64,9 @@ if __name__ == "__main__":
 
             if "复权" in df.columns and len(df) > 0:
                 adj = df["复权"].iloc[-1]
-                if adj == "qfq":
-                    stats["qfq"] += 1
-                    adj_mark = "qfq"
+                if adj == "hfq":
+                    stats["hfq"] += 1
+                    adj_mark = "后复权"
                 elif adj == "none":
                     stats["none"] += 1
                     adj_mark = "未复权"
@@ -104,7 +105,7 @@ if __name__ == "__main__":
     print("-" * 100)
 
     print(f"\n【复权统计】")
-    print(f"  前复权(qfq): {stats['qfq']} 只")
+    print(f"  后复权(hfq): {stats['hfq']} 只")
     print(f"  未复权(none): {stats['none']} 只")
     print(f"  无标记: {stats['unknown']} 只")
 

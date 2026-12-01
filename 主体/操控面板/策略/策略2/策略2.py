@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""策略2 - 均线乖离率反转"""
+"""策略2 - 均线乖离率反转（独立入口）
+
+实现见 main_body/core/strategy2.py（212 行，真正的策略逻辑）；
+本文件只是给 面板/"运行策略2" 按钮用的薄包装，同名是为了沿用旧入口路径，不要在这里写策略。
+"""
 import os
 import sys
 
+# 路径：策略2.py -> 策略2 -> 策略 -> 操控面板 -> 主体
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "main_body"))
-
-# 路径修正：策略2.py -> 策略2 -> 策略 -> 操控面板 -> py_envs
-import os as _os, sys as _sys
-_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))), "main_body"))
 from core import data_processor as dp
 from core import strategy2 as strategy
 from core import pool_manager
 from core import report
 
-EXCLUDE_CODES = {"511010", "511660", "511880", "511990", "511260"}
+EXCLUDE_CODES = strategy.EXCLUDE_CODES
 
 
 def main():
@@ -50,6 +51,9 @@ def main():
         total_max=6,
         exclude_codes=EXCLUDE_CODES,
     )
+    # split_pools 只读历史，观察池历史由调用方显式落盘
+    from core import signal_history as sh
+    sh.record_today("策略2", [r["code"] for r in watch_raw] + [r["code"] for r in rec_raw])
 
     # 补充信息
     watch_pool = [report.enrich(r, data_dict, is_watch=True) for r in watch_raw]

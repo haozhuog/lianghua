@@ -10,7 +10,7 @@
 
 设计原则
 - **纯新增写盘**，不改任何策略判定逻辑，不参与出票。
-- 单文件 `data/cache/forward_records.json`，结构：
+- 单文件 `data/ledger/forward_records.json`（旧版在 data/cache/，首次运行自动迁移），结构：
     {
       "signals": { "<日期>": [ {信号...}, ... ] },     # 出票当日写入
       "updated": "YYYY-MM-DD HH:MM:SS"                 # 最后回填时间
@@ -19,11 +19,11 @@
 
 用法
     # 出票后记录（面板/命令行都会自动调）
-    venv/bin/python tools/forward_log.py --record
+    启动.bat tools/forward_log.py --record
     # 回填收益（收盘后跑）
-    venv/bin/python tools/forward_log.py --fill
+    启动.bat tools/forward_log.py --fill
     # 看统计
-    venv/bin/python tools/forward_log.py --stats
+    启动.bat tools/forward_log.py --stats
 """
 import datetime as dt
 import json
@@ -32,15 +32,32 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from config import settings as cfg
+import pandas as pd
 
-FILE = os.path.join(getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache")),
-                    "forward_records.json")
+from config import settings as cfg
+from core import strategy2 as s2
+
+LEDGER_DIR = os.path.join(cfg.DATA_DIR, "ledger")
+FILE = os.path.join(LEDGER_DIR, "forward_records.json")
+LEGACY_FILE = os.path.join(getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache")),
+                           "forward_records.json")
 FILL_DAYS = (1, 3, 5, 10, 20)
 
 
 # ============ 读写 ============
+def _migrate_legacy():
+    """把旧版台账从 data/cache/（清缓存会误删）迁到 data/ledger/"""
+    if os.path.exists(FILE) or not os.path.exists(LEGACY_FILE):
+        return
+    try:
+        os.makedirs(LEDGER_DIR, exist_ok=True)
+        os.replace(LEGACY_FILE, FILE)
+    except Exception:
+        pass
+
+
 def load():
+    _migrate_legacy()
     if not os.path.exists(FILE):
         return {"signals": {}, "updated": None}
     try:
@@ -73,7 +90,13 @@ def _snapshot(r, side, data_dict):
     day = None
     if df is not None and not df.empty:
         try:
-            close = float(df["收盘"].iloc[-1])
+            # 统一裸价口径：plan 里的 entry/stop/target 都是真实成交价，
+            # 本地 CSV 末行是后复权价，高分红 ETF 两者能差 80%
+            if "原始收盘" in df.columns:
+                raw = pd.to_numeric(df["原始收盘"], errors="coerce").iloc[-1]
+                close = float(raw) if pd.notna(raw) and raw > 0 else float(df["收盘"].iloc[-1])
+            else:
+                close = float(df["收盘"].iloc[-1])
             day = str(df["日期"].iloc[-1])[:10]
         except Exception:
             pass
@@ -81,19 +104,22 @@ def _snapshot(r, side, data_dict):
         close = float(r.get("price") or 0) or None
     return {
         "code": code,
-        "name": r.get("_name") or "",
+        "name": r.get("_name") or r.get("name") or "",
         "side": side,                      # watch / rec
         "date": day or dt.date.today().strftime("%Y-%m-%d"),
         "close": close,
         "entry": plan.get("entry") or close,
-        "stop": plan.get("stop") or lv.get("stop_loss"),
-        "target": plan.get("target") or lv.get("target"),
+        # 兼容两种输入：策略原始结果（plan/levels）与 enrich 后的展示结果
+        # （stop_loss/target_price/odds）。否则面板路径传 enrich 结果会全变 null。
+        "stop": plan.get("stop") or lv.get("stop_loss") or r.get("stop_loss"),
+        "target": plan.get("target") or lv.get("target") or r.get("target_price"),
         "be_trigger": plan.get("be_trigger"),
         "be_price": plan.get("be_price"),
         "shares": plan.get("shares"),
-        "odds": r.get("odds_net"),
+        "odds": r.get("odds_net") if r.get("odds_net") is not None else r.get("odds"),
         "stop_pct": plan.get("stop_pct"),
         "target_pct": plan.get("target_pct"),
+        "time_stop_days": plan.get("time_stop_days") or s2.TIME_STOP_DAYS,
         "score": r.get("score"),
         "extra": r.get("extra_info") or "",
         "filled": {},                      # {"1": {...}, "5": {...}}
@@ -105,7 +131,7 @@ def _snapshot(r, side, data_dict):
 
 
 def record(watch, rec, data_dict=None, dry=False):
-    """把当天出票写进台账；同一天重复跑只更新不重复追加
+    """把当天出票写进台账；同一天重复跑按代码合并，不丢旧信号
 
     关键：台账日期用**数据日期**（本地 CSV 末行），不是系统日期。
     否则收盘前跑会用「今天」标一条实际是昨天收盘的信号，回填时对不上。
@@ -121,7 +147,10 @@ def record(watch, rec, data_dict=None, dry=False):
         return 0, "今天没有出票，未记录"
     # 以信号快照里的数据日期为准（同一天所有票应当一致）
     day = rows[0].get("date") or dt.date.today().strftime("%Y-%m-%d")
-    d["signals"][day] = rows
+    # 合并而非整日覆盖：重跑时新票替换同代码旧票，没再出现的旧票保留
+    new_codes = {r.get("code") for r in rows if r.get("code")}
+    merged = [r for r in (d["signals"].get(day) or []) if r.get("code") not in new_codes]
+    d["signals"][day] = merged + rows
     if dry:
         return len(rows), "（dry-run 未写盘）"
     save(d)
@@ -130,15 +159,27 @@ def record(watch, rec, data_dict=None, dry=False):
 
 # ============ 回填 ============
 def _load_close(code):
-    """读本地 CSV，返回 {日期: 收盘}（按日期升序）"""
+    """读本地 CSV，返回 {日期: 裸价收盘}（按日期升序）
+
+    回填用的 stop/target 是真实成交价，所以这里也必须还原到裸价。
+    """
     from core import data_processor as dp
     try:
         df = dp.load_local_data(code)
         if df is None or df.empty:
             return {}
+        close = df["收盘"]
+        if "原始收盘" in df.columns:
+            raw = pd.to_numeric(df["原始收盘"], errors="coerce")
+            close = raw.where(raw > 0, close)
         out = {}
-        for _, row in df.iterrows():
-            out[str(row["日期"])[:10]] = float(row["收盘"])
+        for day, px in zip(df["日期"].astype(str).str[:10], close):
+            try:
+                v = float(px)
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                out[day] = v
         return out
     except Exception:
         return {}
@@ -203,7 +244,8 @@ def fill():
                         changed += 1
                         break
                 else:
-                    if len(dates) - 1 - idx >= 10:
+                    limit = int(s.get("time_stop_days") or s2.TIME_STOP_DAYS)
+                    if len(dates) - 1 - idx >= limit:
                         px = closes[dates[-1]]
                         s["status"] = "timeout"
                         s["closed_day"] = dates[-1]

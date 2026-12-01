@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """备份面板 v2.0：快照回档 + Git 版本，一个窗口两个标签
-快照存放在 py_envs/归档/backup/
+快照存放在 主体/归档/backup/
 
-  venv/bin/python 操控面板/备份面板.py                打开界面
-  venv/bin/python 操控面板/备份面板.py --backup 备注   命令行备份（原 回档管理.py --backup）
-  venv/bin/python 操控面板/备份面板.py --list         列出全部快照
+  启动.bat 操控面板/备份面板.py                打开界面
+  启动.bat 操控面板/备份面板.py --backup 备注   命令行备份（原 回档管理.py --backup）
+  启动.bat 操控面板/备份面板.py --list         列出全部快照
 
 2026-10-28 合并：本文件已并入原 回档管理.py 与 git管理.py，不再依赖那两个文件。
 """
@@ -26,181 +26,22 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, simpledialog
 
-ROOT = Path(__file__).resolve().parent.parent          # py_envs
-BDIR = ROOT / "归档" / "backup"
-SELF_REL = Path(__file__).resolve().relative_to(ROOT)  # 回档时不覆盖自己
-INDEX_FILE = BDIR / ".index.json"
-SKIP_DIRS = {"venv", "归档", ".backup", "backup", "__pycache__", ".git", ".mypy_cache", ".idea"}
-NAME_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(.*))?\.tar\.gz$")
-KEEP_LATEST = 5
+# ---- 快照核心已抽到 main_body/core/backup.py（2026-12-01），此处只做别名，界面代码不变 ----
+ROOT = Path(__file__).resolve().parent.parent          # 主体/（开发态即 app_home）
+sys.path.insert(0, str(ROOT / "main_body"))
+from config import settings as _cfg                   # noqa: E402
+from core import backup as _bk                        # noqa: E402
 
-
-# ==================== 快照核心 ====================
-
-def fmt_size(n):
-    n = float(n or 0)
-    for unit in ("B", "KB", "MB"):
-        if n < 1024:
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.2f} GB"
-
-
-def _load_index():
-    try:
-        return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _save_index(idx):
-    try:
-        BDIR.mkdir(exist_ok=True)
-        INDEX_FILE.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def list_snapshots():
-    idx = _load_index()
-    out = []
-    if not BDIR.is_dir():
-        return out
-    for p in BDIR.glob("*.tar.gz"):
-        m = NAME_RE.match(p.name)
-        if not m:
-            continue
-        d, t, note = m.groups()
-        try:
-            dt = datetime.datetime.strptime(d + t, "%Y%m%d%H%M%S")
-        except ValueError:
-            continue
-        out.append({
-            "path": p, "name": p.name, "dt": dt,
-            "date": dt.strftime("%Y-%m-%d"), "time": dt.strftime("%H:%M:%S"),
-            "note": note or "", "size": p.stat().st_size,
-            "files": idx.get(p.name, {}).get("files"),
-        })
-    # 排序：先按备注分组（升序），同组内按时间倒序（最新在上）
-    out.sort(key=lambda s: s["dt"], reverse=True)
-    out.sort(key=lambda s: (s["note"] == "", s["note"]))   # 空备注沉到最后
-    return out
-
-
-def make_backup(note="", log=print):
-    """打包整个项目（不含 venv/归档/__pycache__），先写 .part 再改名，避免半成品"""
-    BDIR.mkdir(exist_ok=True)
-    note = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", note or "").strip("_")[:30]
-    while True:
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        out = BDIR / (f"{ts}_{note}.tar.gz" if note else f"{ts}.tar.gz")
-        if not out.exists():
-            break
-        time.sleep(1)
-    tmp = out.with_name(out.name + ".part")
-    total = 0
-    for _r, _d, _f in os.walk(ROOT):
-        _d[:] = [x for x in _d if x not in SKIP_DIRS]
-        total += sum(1 for x in _f if not x.endswith(".pyc") and ".bak_" not in x)
-    n = 0
-    log(f"开始打包 共 {total} 个文件 -> {tmp.name}\n")
-    try:
-        with tarfile.open(tmp, "w:gz") as tar:
-            for root, dirs, files in os.walk(ROOT):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-                for fn in sorted(files):
-                    if fn.endswith(".pyc") or ".bak_" in fn:
-                        continue
-                    p = Path(root) / fn
-                    tar.add(p, arcname=str(p.relative_to(ROOT)))
-                    n += 1
-                    if n % 20 == 0 or n == total:
-                        _pct = 100 * n / total if total else 100
-                        log(f"\r  已打包 {n}/{total} ({_pct:.0f}%)")
-        log("\n")
-        tmp.rename(out)
-    except (Exception, KeyboardInterrupt):
-        tmp.unlink(missing_ok=True)
-        log(f"\n打包中断，已清理临时文件 {tmp.name}\n")
-        raise
-    idx = _load_index()
-    idx[out.name] = {"files": n}
-    _save_index(idx)
-    log(f"已备份 {n} 个文件 -> {out.name}  ({fmt_size(out.stat().st_size)})\n")
-    return out
-
-
-def view_snapshot(path, log=print):
-    with tarfile.open(path, "r:gz") as tar:
-        members = [m for m in tar.getmembers() if m.isfile()]
-    groups = {}
-    for m in members:
-        top = m.name.split("/", 1)[0] if "/" in m.name else "(根目录)"
-        g = groups.setdefault(top, [0, 0])
-        g[0] += 1
-        g[1] += m.size
-    log(f"{Path(path).name}\n共 {len(members)} 个文件\n")
-    for top, (n, size) in sorted(groups.items()):
-        log(f"  {top:<16} {n:>5} 个  {fmt_size(size)}\n")
-    code = sorted((m for m in members
-                   if m.name.endswith((".py", ".json")) and not m.name.startswith("data/")),
-                  key=lambda x: x.name)
-    if code:
-        log("代码与配置：\n")
-        for m in code:
-            log(f"  {m.name}  {fmt_size(m.size)}\n")
-    idx = _load_index()
-    idx.setdefault(Path(path).name, {})["files"] = len(members)
-    _save_index(idx)
-
-
-def restore_snapshot(path, code_only, log=print):
-    """先自动备份当前状态，再解压到临时目录逐个覆盖；code_only 时跳过 data/"""
-    log("回档前先备份当前状态...\n")
-    make_backup("回档前自动", log)
-    n = skipped = 0
-    with tempfile.TemporaryDirectory() as tmpd:
-        with tarfile.open(path, "r:gz") as tar:
-            try:
-                tar.extractall(tmpd, filter="data")
-            except TypeError:
-                for m in tar.getmembers():
-                    if m.name.startswith("/") or ".." in Path(m.name).parts:
-                        raise RuntimeError(f"快照含不安全路径: {m.name}")
-                tar.extractall(tmpd)
-        tmpd = Path(tmpd)
-        for f in sorted(tmpd.rglob("*")):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(tmpd)
-            if rel == SELF_REL:
-                continue
-            if code_only and rel.parts and rel.parts[0] == "data":
-                skipped += 1
-                continue
-            dest = ROOT / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(f, dest)
-            n += 1
-    log(f"已还原 {n} 个文件" + (f"，跳过 data/ 下 {skipped} 个" if skipped else "") + "\n")
-    log("回档前的状态已存为「回档前自动」快照，回错了可以再回档一次撤销。\n")
-
-
-def delete_snapshots(paths):
-    idx = _load_index()
-    n = 0
-    for p in paths:
-        p = Path(p)
-        if p.resolve().parent != BDIR.resolve():      # 只允许删 归档/backup/ 下的快照
-            continue
-        try:
-            p.unlink()
-            n += 1
-        except FileNotFoundError:
-            pass
-        idx.pop(p.name, None)
-    _save_index(idx)
-    return n
+BDIR = _bk.backup_dir()
+INDEX_FILE = _bk.index_file()
+SELF_REL = _bk.self_rel()
+KEEP_LATEST = _bk.KEEP_LATEST
+fmt_size = _bk.fmt_size
+list_snapshots = _bk.list_snapshots
+make_backup = _bk.make_backup
+view_snapshot = _bk.view_snapshot
+restore_snapshot = _bk.restore_snapshot
+delete_snapshots = _bk.delete_snapshots
 
 
 # ==================== 界面风格（同量化面板）====================
@@ -718,15 +559,11 @@ class BackupPanel:
 # ==================== Git 版本（原 git管理.py）====================
 
 def run_git(*args):
-    try:
-        r = subprocess.run(
-            ["git"] + list(args), cwd=ROOT,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=30,
-        )
-        return r.returncode, r.stdout, r.stderr
-    except Exception as e:
-        return -1, "", str(e)
+    """git 可执行文件由 core.backup.find_git() 解析（PATH → runtime/git），不再写死 "git"。"""
+    code, out, err = _bk.run_git(*args, cwd=ROOT)
+    if code == 127:
+        return -1, "", err
+    return code, out, err
 
 
 class GitPanel:

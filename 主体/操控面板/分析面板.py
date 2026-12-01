@@ -27,7 +27,7 @@ from pathlib import Path
 import re
 
 
-EXCLUDE_CODES = {"511010", "511660", "511880", "511990", "511260"}
+EXCLUDE_CODES = strategy2.EXCLUDE_CODES
 UI_STATE_FILE = os.path.join(cfg.CACHE_DIR, "ui_state.json")
 _ETF_NAME_CACHE = None
 _SPINNER_KEYS = (
@@ -280,6 +280,9 @@ def _run_forward():
             for r in results:
                 r["_name"] = report.get_etf_name(r["code"])
             wr, rr = pool_manager.split_pools(results, "策略2", 5, 3, 6, EXCLUDE_CODES)
+            # split_pools 只读历史，观察池历史由调用方显式落盘
+            from core import signal_history as _sh
+            _sh.record_today("策略2", [r["code"] for r in wr] + [r["code"] for r in rr])
             n, msg = fl.record(wr, rr, data_dict)
             print("今日记录: " + msg)
         else:
@@ -304,6 +307,11 @@ def _run_strategy(strategy_name, analyzer, push_title):
     print(f"市场情绪 {ms:.0f}/100   市场评分 {msc:.0f}/100")
     results = pool_manager.dedup_similar(results, report.get_etf_name)
     wr, rr = pool_manager.split_pools(results, strategy_name, 5, 3, 6, EXCLUDE_CODES)
+    for r in wr + rr:
+        r["_name"] = r.get("_name") or report.get_etf_name(r["code"])
+    # split_pools 只读历史，观察池历史由调用方显式落盘
+    from core import signal_history as _sh
+    _sh.record_today(strategy_name, [r["code"] for r in wr] + [r["code"] for r in rr])
     watch = [report.enrich(r, data_dict, True) for r in wr]
     rec = [report.enrich(r, data_dict, False) for r in rr]
     report.print_pools(strategy_name, watch, rec)
@@ -316,7 +324,8 @@ def _run_strategy(strategy_name, analyzer, push_title):
     # 前向验证记录（P0-2）：出票即落盘，供日后回填胜率；失败不影响主流程
     try:
         from core import forward_log as _fl
-        _n, _msg = _fl.record(watch, rec, data_dict)
+        # 传原始结果（含 plan/levels），不能传 enrich 后的展示字典
+        _n, _msg = _fl.record(wr, rr, data_dict)
         print("前向记录: " + _msg)
     except Exception as _e:
         print("[警告] 前向记录写入失败: %s" % _e)
@@ -601,6 +610,12 @@ class Btn3D(tk.Frame):
 
 
 class QuantPanel:
+    # 回测资金滚轮的边界与步长。原来只有 _bt_step 引用、类里没定义，
+    # 一滚就 AttributeError（Tk 回调吞掉），功能等于没有。
+    BT_MIN = 500
+    BT_MAX = 1000000
+    BT_STEP = 100
+
     def __init__(self, root):
         self.root = root
         self.root.title("分析面板")
@@ -1314,6 +1329,8 @@ class QuantPanel:
             self._watch_chart(a, df)
             watcher.loop([code], levels, 60, out=self._watch_push,
                          on_data=self._watch_chart,
+                         # 面板只做界面展示，不能真的推微信（loop 默认 push=True）
+                         push=False,
                          should_stop=lambda: self._watch_flag.get("stop", True))
         except Exception as e:
             self._watch_push("信息跟踪出错: %s" % e)
@@ -1742,24 +1759,38 @@ class QuantPanel:
                 self._write_log(f"  {f}  读取失败: {e}\n")
 
     def on_clear_cache(self):
+        # 这些是真实台账/历史，不是缓存，清缓存绝不能碰
+        keep_files = {"ui_state.json", "forward_records.json",
+                      "watch_state.json", "watch_alert.log"}
         if not messagebox.askyesno(
-            "确认", "清空缓存？（不影响行情数据，保留界面状态）", parent=self.root,
+            "确认",
+            "清空缓存？\n\n"
+            "会删除：行情列表缓存、前复权缓存、推送快照、分时缓存。\n"
+            "不会删除：前向验证台账、观察池历史、跟踪状态、界面状态。\n"
+            "（不影响行情 CSV）",
+            parent=self.root,
         ):
             return
         if os.path.exists(cfg.CACHE_DIR):
             for f in os.listdir(cfg.CACHE_DIR):
-                if f == "ui_state.json":
+                if f in keep_files or f.startswith("history_"):
                     continue
                 p = os.path.join(cfg.CACHE_DIR, f)
                 try:
                     if os.path.isfile(p):
                         os.remove(p)
-                    elif os.path.isdir(p) and f == "qfq":
-                        shutil.rmtree(p)
+                    elif os.path.isdir(p):
+                        if f == "qfq":
+                            shutil.rmtree(p)
+                        elif f == "minute":
+                            for sub in os.listdir(p):
+                                sp = os.path.join(p, sub)
+                                if os.path.isfile(sp):
+                                    os.remove(sp)
                 except Exception:
                     pass
         self._switch_center("output")
-        self._write_log("缓存已清空（保留 ui_state.json）\n")
+        self._write_log("缓存已清空（保留前向台账、观察池历史、跟踪状态、ui_state.json）\n")
 
     def on_clear_data(self):
         msg = f"即将清空全部本地行情数据:\n{cfg.ETF_DATA_DIR}\n\n此操作不可恢复。"
@@ -1785,29 +1816,14 @@ class QuantPanel:
             return 3000
 
     def _bt_save(self, v):
-        import re as _re
-        from pathlib import Path as _P
         self._bt_job = None
         try:
-            p = _P(cfg.__file__).resolve()
-            txt = p.read_text(encoding="utf-8")
-            line = f"CAPITAL = {int(v)}"
-            # 修正：原正则写成双反斜杠，永不匹配，导致滚轮每次滚动都追加一行 CAPITAL
-            if _re.search(r"^CAPITAL\s*=", txt, _re.M):
-                txt = _re.sub(r"^CAPITAL\s*=.*$", line, txt, flags=_re.M)
-                # 兜底：历史上若残留多行 CAPITAL，只保留第一行，保证唯一真值
-                _ls, _seen = [], False
-                for _l in txt.splitlines():
-                    if _re.match(r"^CAPITAL\s*=", _l):
-                        if _seen:
-                            continue
-                        _seen = True
-                    _ls.append(_l)
-                txt = "\n".join(_ls) + "\n"
+            # 2026-12-01：资金改持久化到 <app_home>/config/app_config.json（settings.set_capital），
+            # 不再回写 settings.py —— 冻结打包后 settings.py 在 _internal 里，回写会随升级丢失。
+            if hasattr(cfg, "set_capital"):
+                cfg.set_capital(int(v))
             else:
-                txt = txt.rstrip() + "\n\n# 回测资金（面板滚轮调整）\n" + line + "\n"
-            p.write_text(txt, encoding="utf-8")
-            cfg.CAPITAL = int(v)
+                cfg.CAPITAL = int(v)
         except Exception as e:
             if hasattr(self, "_bt_note"):
                 self._bt_note.config(text=f"保存失败: {e}")

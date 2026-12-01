@@ -33,6 +33,10 @@ BE_ATR = 0.6            # 浮盈达到 BE_ATR × ATR 后保本
 TIME_STOP_DAYS = 10     # 最长持有交易日
 FEE_RATE = 0.0001       # 佣金万1
 MIN_FEE = 5.0           # 单边最低 5 元（不免五）
+
+# 货币/现金类 ETF 一律不进策略池。放在这里做唯一口径：
+# 分析面板、策略2 独立入口、tools/forward_log 都引用它，别再各写一份。
+EXCLUDE_CODES = {"511010", "511660", "511880", "511990", "511260"}
 TICK = 0.001
 
 GATE_NAMES = ["乖离率<0", f"分位≤{GATE_PCT}%", f"乖离收敛≥-{SHRINK_TOL}", "MA20在上方", "满仓够1手"]

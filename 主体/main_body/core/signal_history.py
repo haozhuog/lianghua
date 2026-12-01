@@ -6,8 +6,9 @@
 - 「最近 N 天」按**已记录的历史日期**回溯，不再按自然日：
   原来用 datetime.timedelta(days=i) 逐日历日查表，遇到周末/长假必然落空，
   导致观察池（依靠"近 5 天重复出现"判定）在假期后长期为 0 只。
-- 保留天数由 KEEP_RECENT_DAYS（默认 10，喂观察池）与 KEEP_MAX_DAYS（默认 120，
-  留作前向验证样本）共同约束：最近 KEEP_RECENT_DAYS 条一定保留，其余最多再留到 KEEP_MAX_DAYS 条。
+- 历史最多保留 KEEP_MAX_DAYS 条（默认 120，留作前向验证样本）。
+  KEEP_RECENT_DAYS 只是观察池的回看窗口说明，不参与裁剪——裁剪按日期倒序切片，
+  最近的自然在里面，不需要单独"保底"（旧写法 max(10, 120) 恒等于 120，常量形同虚设）。
 """
 import os
 import json
@@ -39,8 +40,7 @@ def load_history(strategy_name):
 def save_history(strategy_name, history):
     path = get_history_file(strategy_name)
     sorted_dates = sorted(history.keys(), reverse=True)
-    # 近 KEEP_RECENT_DAYS 条一定保留（观察池要用），其余最多留到 KEEP_MAX_DAYS 条
-    keep = sorted_dates[:max(KEEP_RECENT_DAYS, KEEP_MAX_DAYS)]
+    keep = sorted_dates[:KEEP_MAX_DAYS]
     history = {d: history[d] for d in keep}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

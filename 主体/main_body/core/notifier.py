@@ -5,10 +5,12 @@ import json
 import os
 import requests
 from config import settings as cfg
+from config.app_paths import secret_file
 
 
-SECRET_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                           "config", "secret.json")
+def _secret_path():
+    """secret.json 位置：<app_home>/config/secret.json（开发态回退到 main_body/config/secret.json）。"""
+    return secret_file()
 
 
 def _token():
@@ -21,7 +23,7 @@ def _token():
     if v:
         return v
     try:
-        with open(SECRET_FILE, "r", encoding="utf-8") as f:
+        with open(secret_file(), "r", encoding="utf-8") as f:
             d = json.load(f)
         v = (d.get("PUSHPLUS_TOKEN") or "").strip()
         if v:
@@ -37,7 +39,7 @@ def send_pushplus_html(html_content, title="量化信号", token=None):
         token = _token()
 
     if not token:
-        return False, "PushPlus token 未配置（检查 config/settings.py 的 PUSHPLUS_TOKEN）"
+        return False, "PushPlus token 未配置（在「设置」页填写，或写入 config/secret.json 的 PUSHPLUS_TOKEN）"
 
     payload = {
         "token": token,

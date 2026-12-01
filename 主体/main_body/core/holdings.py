@@ -23,10 +23,10 @@
     }
 
 用法
-    venv/bin/python tools/holdings.py --list              # 列出持仓
-    venv/bin/python tools/holdings.py --buy 560860 1.110 100 --date 2026-11-24 --note 建仓
-    venv/bin/python tools/holdings.py --sell 560860 --price 1.16 --date 2026-11-26
-    venv/bin/python tools/holdings.py --check             # 逐只跑离场判定
+    启动.bat tools/holdings.py --list              # 列出持仓
+    启动.bat tools/holdings.py --buy 560860 1.110 100 --date 2026-11-24 --note 建仓
+    启动.bat tools/holdings.py --sell 560860 --price 1.16 --date 2026-11-26
+    启动.bat tools/holdings.py --check             # 逐只跑离场判定
 """
 import datetime as dt
 import json
@@ -107,7 +107,9 @@ def sell(code, price=None, day=None, note=""):
         gain = (float(price) - h["buy_price"]) * h["shares"]
         fee = max(cost * s2.FEE_RATE, s2.MIN_FEE) + max(float(price) * h["shares"] * s2.FEE_RATE, s2.MIN_FEE)
         h["pnl_amount"] = round(gain - fee, 2)
-        h["pnl_pct"] = round((float(price) / h["buy_price"] - 1) * 100, 3)
+        # 口径统一：pnl_amount 已扣双边佣金，pnl_pct 也要扣，否则两个数对不上
+        h["pnl_pct"] = round((gain - fee) / cost * 100, 3) if cost else None
+        h["pnl_pct_gross"] = round((float(price) / h["buy_price"] - 1) * 100, 3)
     _save(FILE, d)
     c = load_closed()
     c[code + "@" + h["buy_date"]] = h
@@ -132,6 +134,27 @@ def _trading_days_since(df, buy_day):
     return int((d > buy_day).sum())
 
 
+def _with_raw_prices(ind):
+    """把后复权指标表还原到裸价口径。
+
+    台账里的 buy_price、plan["stop"]/["target"] 都是真实成交价（裸价），而本地
+    CSV 存的是后复权价（hfq = 裸价 + 累计分红）。高分红 ETF 两者能差 80%，
+    直接比较会把止损/目标/保本线全部判错。这里统一按
+    offset = 收盘 - 原始收盘 还原，MA20 同减；ATR 是价差，加法复权下不变。
+    """
+    ind = ind.copy()
+    close = pd.to_numeric(ind["收盘"], errors="coerce")
+    if "原始收盘" in ind.columns:
+        raw = pd.to_numeric(ind["原始收盘"], errors="coerce")
+        raw = raw.where(raw > 0, close)
+    else:
+        raw = close.copy()
+    ind["_裸收"] = raw
+    ind["_偏移"] = close - raw
+    ind["_MA20裸"] = pd.to_numeric(ind["MA20"], errors="coerce") - ind["_偏移"]
+    return ind
+
+
 def check_one(code, h, data_dict):
     """对一只持仓跑离场判定，返回结论 dict"""
     if code not in data_dict:
@@ -140,9 +163,9 @@ def check_one(code, h, data_dict):
     if len(df) < 60:
         return {"code": code, "error": "%s 历史不足 60 天" % code}
 
-    ind = s2.add_indicators(df)
+    ind = _with_raw_prices(s2.add_indicators(df))
     row = ind.iloc[-1]
-    price = float(row["收盘"])
+    price = float(row["_裸收"])
     today = str(row["日期"])[:10]
     atr_now = row["ATR"]
     if pd.isna(atr_now) or atr_now <= 0:
@@ -156,8 +179,8 @@ def check_one(code, h, data_dict):
     row_buy = _row_on(ind, buy_day)
     atr_entry = float(row_buy["ATR"]) if (row_buy is not None and pd.notna(row_buy["ATR"])
                                           and row_buy["ATR"] > 0) else float(atr_now)
-    ma20_entry = float(row_buy["MA20"]) if (row_buy is not None and pd.notna(row_buy["MA20"])
-                                            and row_buy["MA20"] > 0) else float(row["MA20"])
+    ma20_entry = float(row_buy["_MA20裸"]) if (row_buy is not None and pd.notna(row_buy["_MA20裸"])
+                                              and row_buy["_MA20裸"] > 0) else float(row["_MA20裸"])
 
     plan = h.get("plan") or {}
     # 止损：优先用建仓时锁定的，否则按买入日 ATR 重算
@@ -201,7 +224,7 @@ def check_one(code, h, data_dict):
     be_usable = bool(be_price and float(be_price) < target)   # 成本价高于目标时保本无意义
     after = ind[ind["日期"].astype(str).str[:10] >= buy_day]
     if be_usable and not after.empty:
-        be_hit = bool((after["收盘"].astype(float) >= be_trigger).any())
+        be_hit = bool((after["_裸收"].astype(float) >= be_trigger).any())
     eff_stop = stop
     if be_hit and be_usable and be_price and be_price > stop:
         eff_stop = float(be_price)
@@ -223,7 +246,7 @@ def check_one(code, h, data_dict):
         verdict, level = "★★★ 到时间上限，了结", 3
     elif pnl_pct <= -2.0:
         verdict, level = "★★ 浮亏 %.2f%%，接近止损，盯紧" % pnl_pct, 2
-    elif price < float(row["MA20"]) and pnl_pct < 0:
+    elif price < float(row["_MA20裸"]) and pnl_pct < 0:
         verdict, level = "★ 跌破 MA20 且浮亏，转弱观察", 1
     else:
         verdict, level = "持有观察", 0

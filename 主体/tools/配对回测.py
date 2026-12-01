@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 用法: venv/bin/python tools/配对回测.py 配对清单.txt 2022-01-01
+# 用法: 启动.bat tools/配对回测.py 配对清单.txt 2022-01-01
 """无未来信息版回测：半衰期与时间上限只在「当日可得的数据」上估，其余口径不变。
 用法: python mbt2.py pairs.txt [起始日]
 """

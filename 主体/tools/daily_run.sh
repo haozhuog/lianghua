@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# ***** 已失效（2026-11-30 项目迁至 Windows 外置硬盘，仅留档，不要运行）*****
+# 本脚本依赖 venv/ 与 extralibs/，这两个目录在本项目已不存在。
+# Windows 下请用同目录的 启动.bat / 启动-*.bat（见 AI/目录与入口约定.md 第三节）。
 # 收盘后自动跑批（P0-3）
 #
 # 做三件事：
@@ -10,7 +13,8 @@
 #          并把完整日志留在 data/cache/daily_run_YYYYMMDD.log
 #
 # 手动跑：./tools/daily_run.sh
-# 定时：crontab 见 tools/daily_run.cron
+# 定时：Linux 下用 crontab 调本脚本（原先的 tools/daily_run.cron 已不存在；
+#       Windows 下请用「任务计划程序」调用 零散文件/启动.bat main_body/main.py 等，见 AI/目录与入口约定.md）
 
 set -uo pipefail
 
@@ -19,7 +23,7 @@ cd "$HERE" || exit 1
 
 DAY="$(date '+%Y%m%d')"
 LOG="data/cache/daily_run_${DAY}.log"
-PY="$HERE/venv/bin/python"
+PY="$HERE/venv/bin/python"   # 已失效：venv/ 不存在，见文件头
 
 mkdir -p data/cache
 : > "$LOG"
@@ -75,6 +79,7 @@ if ! "$PY" - >> "$LOG" 2>&1 <<'PYEOF'
 import sys, os
 sys.path.insert(0, os.path.join(os.getcwd(), "main_body"))
 from core import data_processor as dp, strategy2, pool_manager, report, forward_log as fl
+from core import signal_history as sh
 
 data = dp.load_all_clean()
 print("加载 %d 只" % len(data))
@@ -86,11 +91,12 @@ if not results:
     raise SystemExit(0)
 
 results = pool_manager.dedup_similar(results, report.get_etf_name)
-wr, rr = pool_manager.split_pools(results, "策略2", 5, 3, 6, set())
+wr, rr = pool_manager.split_pools(results, "策略2", 5, 3, 6, strategy2.EXCLUDE_CODES)
+sh.record_today("策略2", [r["code"] for r in wr] + [r["code"] for r in rr])
 watch = [report.enrich(r, data, True) for r in wr]
 rec = [report.enrich(r, data, False) for r in rr]
 report.print_pools("策略2", watch, rec)
-n, msg = fl.record(watch, rec, data)
+n, msg = fl.record(wr, rr, data)
 print("前向记录: " + msg)
 report.save_push_cache("策略2 均线反转", watch, rec, ms, msc, data)
 ok, msg = report.push("策略2 均线反转", watch, rec, ms, msc)
