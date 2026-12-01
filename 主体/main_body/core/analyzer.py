@@ -32,14 +32,22 @@ def add_indicators(df):
     loss = -delta.clip(upper=0)
     avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
-    rs = avg_gain / avg_loss
-    df["RSI"] = 100 - 100 / (1 + rs)
+    valid_rsi = avg_gain.notna() & avg_loss.notna()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+    rsi = np.where(valid_rsi & (avg_loss == 0), np.where(avg_gain > 0, 100.0, 50.0), rsi)
+    df["RSI"] = pd.Series(rsi, index=df.index)
 
     df["BOLL_MID"] = df["收盘"].rolling(20).mean()
     boll_std = df["收盘"].rolling(20).std()
     df["BOLL_UP"] = df["BOLL_MID"] + 2 * boll_std
     df["BOLL_DN"] = df["BOLL_MID"] - 2 * boll_std
-    df["BOLL_POS"] = (df["收盘"] - df["BOLL_DN"]) / (df["BOLL_UP"] - df["BOLL_DN"])
+    boll_span = df["BOLL_UP"] - df["BOLL_DN"]
+    df["BOLL_POS"] = np.where(
+        boll_span > 0,
+        (df["收盘"] - df["BOLL_DN"]) / boll_span.replace(0, np.nan),
+        np.where(boll_span.notna(), 0.5, np.nan),
+    )
 
     high_low = df["最高"] - df["最低"]
     high_prev = (df["最高"] - df["收盘"].shift(1)).abs()
@@ -89,9 +97,11 @@ def calc_tech_score(row, df=None):
         elif dif_now > dea_now:
             # 金叉分支
             if macd_now > macd_prev > macd_prev2:
-                macd_score = 22  # 金叉+红柱放大
+                macd_score = 30  # 金叉+红柱放大（MACD 满分 30）
+            elif macd_now > 0:
+                macd_score = 25  # 金叉且红柱
             else:
-                macd_score = 20  # 金叉
+                macd_score = 20  # 零轴下金叉
         else:
             # 未金叉分支
             dif_prev = df["DIF"].iloc[-2]
@@ -123,7 +133,7 @@ def calc_tech_score(row, df=None):
                             checks += 1
 
                         if checks >= 2:
-                            macd_score = 25
+                            macd_score = 22
                         else:
                             macd_score = 15
                     else:
@@ -183,10 +193,16 @@ def calc_tech_score(row, df=None):
 
 def calc_market_sentiment(data_dict):
     up = down = 0
+    rets = []
     for code, df in data_dict.items():
         if len(df) < 2:
             continue
-        ret = df["收盘"].iloc[-1] / df["收盘"].iloc[-2] - 1
+        prev = df["收盘"].iloc[-2]
+        curr = df["收盘"].iloc[-1]
+        if pd.isna(prev) or pd.isna(curr) or prev <= 0:
+            continue
+        ret = curr / prev - 1
+        rets.append(float(ret))
         if ret > 0:
             up += 1
         elif ret < 0:
@@ -208,10 +224,23 @@ def calc_market_sentiment(data_dict):
     else:
         s1 = 0
 
-    s2 = 20 if ratio >= 1 else 10
-    s3 = 20 if ratio >= 1 else 10
+    # 涨跌家数占比（0~30）
+    s2 = round((up / total) * 30)
 
-    return s1 + s2 + s3
+    # 市场平均涨跌幅动量（0~30）
+    avg_ret = sum(rets) / len(rets) if rets else 0.0
+    if avg_ret >= 0.01:
+        s3 = 30
+    elif avg_ret >= 0.003:
+        s3 = 22
+    elif avg_ret >= 0:
+        s3 = 15
+    elif avg_ret >= -0.005:
+        s3 = 8
+    else:
+        s3 = 0
+
+    return min(100, max(0, int(round(s1 + s2 + s3))))
 
 
 # ==================== 资金面评分 ====================
@@ -362,28 +391,99 @@ def calc_risk_adjusted_levels(df, risk_score):
 
 # ==================== 硬条件检查 ====================
 
-def check_conditions(row, df, market_score, odds, min_score):
+def _eval_hist_match(df, top_k=20, min_gap=20, forward_days=10):
+    """快速向量化历史相似状态检验：同状态下未来 forward_days 日胜率≥50% 且均值为正"""
+    if df is None or len(df) < 60 + forward_days + top_k * 2:
+        return False
+    close = pd.to_numeric(df["收盘"], errors="coerce")
+    vol = pd.to_numeric(df["成交量"], errors="coerce")
+    vol_s = close.pct_change().rolling(20).std() * np.sqrt(252)
+    mom_s = close / close.shift(20) - 1
+    if "RSI" in df.columns:
+        rsi_s = pd.to_numeric(df["RSI"], errors="coerce") / 100.0
+    else:
+        delta = close.diff()
+        ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+        al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+        rsi_s = (100 - 100 / (1 + ag / al.replace(0, np.nan))) / 100.0
+        rsi_s = rsi_s.where(al > 0, np.where(ag > 0, 1.0, 0.5))
+    if "BOLL_POS" in df.columns:
+        bp_s = pd.to_numeric(df["BOLL_POS"], errors="coerce")
+    else:
+        ma20 = close.rolling(20).mean()
+        sd20 = close.rolling(20).std()
+        bp_s = np.where(sd20 > 0, (close - (ma20 - 2 * sd20)) / (4 * sd20), 0.5)
+    vol_ma = vol.rolling(20).mean()
+    vr_s = np.where(vol_ma > 0, vol / vol_ma.replace(0, np.nan), 1.0)
+    fwd = close.shift(-forward_days) / close - 1
+
+    feats = np.column_stack([vol_s.to_numpy(float), mom_s.to_numpy(float),
+                             np.asarray(rsi_s, float), np.asarray(bp_s, float),
+                             np.asarray(vr_s, float)])
+    curr = feats[-1]
+    if not np.isfinite(curr).all():
+        return False
+    hist_end = len(df) - forward_days - 1
+    if hist_end <= 60:
+        return False
+    hist = feats[60:hist_end]
+    hist_fwd = fwd.to_numpy(float)[60:hist_end]
+    valid = np.isfinite(hist).all(axis=1) & np.isfinite(hist_fwd)
+    if valid.sum() < top_k * 2:
+        return False
+    h_valid = hist[valid]
+    f_valid = hist_fwd[valid]
+    orig_idx = np.flatnonzero(valid) + 60
+    mean = h_valid.mean(axis=0)
+    std = h_valid.std(axis=0)
+    std[std == 0] = 1.0
+    dists = np.sqrt(((((h_valid - mean) / std) - ((curr - mean) / std)) ** 2).sum(axis=1))
+    order = np.argsort(dists)
+    rets, used = [], []
+    for k in order:
+        idx = int(orig_idx[k])
+        if any(abs(idx - u) < min_gap for u in used):
+            continue
+        used.append(idx)
+        rets.append(float(f_valid[k]))
+        if len(rets) >= top_k:
+            break
+    if len(rets) < 5:
+        return False
+    arr = np.asarray(rets)
+    return bool((arr > 0).mean() >= 0.5 and arr.mean() > 0)
+
+
+def check_conditions(row, df, market_score, odds, min_score, hist_stats=None):
     cond = {}
 
     if not pd.isna(row["MA60"]):
-        cond["均线多头"] = row["MA5"] > row["MA10"] > row["MA20"] > row["MA60"]
+        cond["均线多头"] = bool(row["MA5"] > row["MA10"] > row["MA20"] > row["MA60"])
     else:
         cond["均线多头"] = False
 
     dif, dea, macd = row["DIF"], row["DEA"], row["MACD"]
-    cond["MACD金叉"] = (dif > dea and macd > 0) if not pd.isna(macd) else False
+    cond["MACD金叉"] = bool(dif > dea and macd > 0) if not pd.isna(macd) else False
 
     if not pd.isna(row["VOL_MA20"]):
         close_up = len(df) >= 2 and df["收盘"].iloc[-1] > df["收盘"].iloc[-2]
         vol_up = row["成交量"] > row["VOL_MA20"]
-        cond["量价配合"] = close_up and vol_up
+        cond["量价配合"] = bool(close_up and vol_up)
     else:
         cond["量价配合"] = False
 
-    cond["赔率≥2.5"] = odds >= 2.5
-    cond["评分≥75"] = min_score >= 75
-    cond["历史匹配"] = True
-    cond["市场≥60"] = market_score >= 60
+    cond["赔率≥2.5"] = bool(odds >= 2.5)
+    cond["评分≥75"] = bool(min_score >= 75)
+    if hist_stats is not None:
+        s_fwd = hist_stats.get(10) or hist_stats.get(20) or hist_stats.get(5) or {}
+        cond["历史匹配"] = bool(
+            s_fwd.get("count", 0) >= 5
+            and s_fwd.get("win_rate", 0) >= 0.5
+            and s_fwd.get("avg_return", 0) > 0
+        )
+    else:
+        cond["历史匹配"] = _eval_hist_match(df)
+    cond["市场≥60"] = bool(market_score >= 60)
 
     satisfied = sum(cond.values())
     return satisfied, cond

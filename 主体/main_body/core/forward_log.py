@@ -38,30 +38,48 @@ from config import settings as cfg
 from core import strategy2 as s2
 
 LEDGER_DIR = os.path.join(cfg.DATA_DIR, "ledger")
-FILE = os.path.join(LEDGER_DIR, "forward_records.json")
-LEGACY_FILE = os.path.join(getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache")),
-                           "forward_records.json")
+_INIT_FILE = os.path.join(LEDGER_DIR, "forward_records.json")
+_INIT_LEGACY_FILE = os.path.join(getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache")),
+                                 "forward_records.json")
+FILE = _INIT_FILE
+LEGACY_FILE = _INIT_LEGACY_FILE
 FILL_DAYS = (1, 3, 5, 10, 20)
+
+
+def _file():
+    if FILE != _INIT_FILE:
+        return FILE
+    return os.path.join(cfg.DATA_DIR, "ledger", "forward_records.json")
+
+
+def _legacy_file():
+    if LEGACY_FILE != _INIT_LEGACY_FILE:
+        return LEGACY_FILE
+    cache_dir = getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache"))
+    return os.path.join(cache_dir, "forward_records.json")
 
 
 # ============ 读写 ============
 def _migrate_legacy():
     """把旧版台账从 data/cache/（清缓存会误删）迁到 data/ledger/"""
-    if os.path.exists(FILE) or not os.path.exists(LEGACY_FILE):
+    target = _file()
+    legacy = _legacy_file()
+    if os.path.exists(target) or not os.path.exists(legacy):
         return
     try:
-        os.makedirs(LEDGER_DIR, exist_ok=True)
-        os.replace(LEGACY_FILE, FILE)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.replace(legacy, target)
     except Exception:
         pass
 
 
 def load():
     _migrate_legacy()
-    if not os.path.exists(FILE):
+    target = _file()
+    if not os.path.exists(target):
         return {"signals": {}, "updated": None}
     try:
-        with open(FILE, "r", encoding="utf-8") as f:
+        with open(target, "r", encoding="utf-8") as f:
             d = json.load(f)
         if not isinstance(d, dict) or "signals" not in d:
             return {"signals": {}, "updated": None}
@@ -71,12 +89,13 @@ def load():
 
 
 def save(d):
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
+    target = _file()
+    os.makedirs(os.path.dirname(target), exist_ok=True)
     d["updated"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    tmp = FILE + ".tmp"
+    tmp = target + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, FILE)
+    os.replace(tmp, target)
 
 
 # ============ 记录 ============
@@ -145,16 +164,20 @@ def record(watch, rec, data_dict=None, dry=False):
             rows.append(_snapshot(r, side, data_dict))
     if not rows:
         return 0, "今天没有出票，未记录"
-    # 以信号快照里的数据日期为准（同一天所有票应当一致）
-    day = rows[0].get("date") or dt.date.today().strftime("%Y-%m-%d")
-    # 合并而非整日覆盖：重跑时新票替换同代码旧票，没再出现的旧票保留
-    new_codes = {r.get("code") for r in rows if r.get("code")}
-    merged = [r for r in (d["signals"].get(day) or []) if r.get("code") not in new_codes]
-    d["signals"][day] = merged + rows
+    by_day = {}
+    for row in rows:
+        day = row.get("date") or dt.date.today().strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append(row)
+    # 按各自的数据日期分组写入；同日重跑按代码合并，不丢旧信号
+    for day, day_rows in by_day.items():
+        new_codes = {r.get("code") for r in day_rows if r.get("code")}
+        merged = [r for r in (d["signals"].get(day) or []) if r.get("code") not in new_codes]
+        d["signals"][day] = merged + day_rows
     if dry:
         return len(rows), "（dry-run 未写盘）"
     save(d)
-    return len(rows), "已记录 %d 条到 %s" % (len(rows), day)
+    days_str = ", ".join(sorted(by_day))
+    return len(rows), "已记录 %d 条到 %s" % (len(rows), days_str)
 
 
 # ============ 回填 ============
@@ -223,36 +246,53 @@ def fill():
                 }
                 changed += 1
 
-            # 状态判定（逐日走，直到触发）
+            # 状态判定（在 time_stop_days 窗口内逐日走：先判当前止损/止盈，再判当日是否触发保本抬升）
             if s.get("status") == "open":
-                stop = s.get("stop")
-                target = s.get("target")
-                for j in range(idx + 1, len(dates)):
+                stop = float(s["stop"]) if s.get("stop") else None
+                target = float(s["target"]) if s.get("target") else None
+                be_trigger = float(s["be_trigger"]) if s.get("be_trigger") else None
+                be_price = float(s["be_price"]) if s.get("be_price") else None
+                be_usable = bool(be_trigger and be_price and (target is None or be_price < target))
+                be_hit = bool(s.get("be_hit"))
+                eff_stop = (max(stop, be_price) if stop else be_price) if (be_hit and be_usable) else stop
+
+                limit = max(1, int(s.get("time_stop_days") or s2.TIME_STOP_DAYS))
+                end_idx = min(len(dates) - 1, idx + limit)
+                for j in range(idx + 1, end_idx + 1):
                     px = closes[dates[j]]
-                    if stop and px <= stop:
+                    if eff_stop and px <= eff_stop:
                         s["status"] = "stopped"
                         s["closed_day"] = dates[j]
                         s["closed_price"] = round(px, 4)
-                        s["ret_pct"] = round((px / base_close - 1) * 100, 3)
+                        s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
+                        if be_hit and be_usable and (stop is None or eff_stop > stop):
+                            s["be_closed"] = True
                         changed += 1
                         break
                     if target and px >= target:
                         s["status"] = "targeted"
                         s["closed_day"] = dates[j]
                         s["closed_price"] = round(px, 4)
-                        s["ret_pct"] = round((px / base_close - 1) * 100, 3)
+                        s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
                         changed += 1
                         break
+                    if be_usable and not be_hit and px >= be_trigger:
+                        be_hit = True
+                        eff_stop = max(eff_stop, be_price) if eff_stop else be_price
+                        if not s.get("be_hit"):
+                            s["be_hit"] = True
+                            changed += 1
                 else:
-                    limit = int(s.get("time_stop_days") or s2.TIME_STOP_DAYS)
-                    if len(dates) - 1 - idx >= limit:
-                        px = closes[dates[-1]]
+                    if idx + limit < len(dates):
+                        timeout_day = dates[idx + limit]
+                        px = closes[timeout_day]
                         s["status"] = "timeout"
-                        s["closed_day"] = dates[-1]
+                        s["closed_day"] = timeout_day
                         s["closed_price"] = round(px, 4)
-                        s["ret_pct"] = round((px / base_close - 1) * 100, 3)
+                        s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
                         changed += 1
-    save(d)
+    if changed:
+        save(d)
     return total, changed
 
 
@@ -274,6 +314,8 @@ def stats():
         "stopped": len([r for r in rows if r.get("status") == "stopped"]),
         "targeted": len([r for r in rows if r.get("status") == "targeted"]),
         "timeout": len([r for r in rows if r.get("status") == "timeout"]),
+        "be_hit": len([r for r in rows if r.get("be_hit")]),
+        "be_closed": len([r for r in rows if r.get("be_closed")]),
         "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
         "avg_ret": round(sum(r["ret_pct"] for r in closed) / len(closed), 3) if closed else None,
         "avg_win": round(sum(r["ret_pct"] for r in wins) / len(wins), 3) if wins else None,

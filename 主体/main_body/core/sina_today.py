@@ -27,7 +27,7 @@ TRIES, WAIT = 3, 5
 
 
 def _sym(code):
-    return ("sh" if code.startswith(("5", "6")) else "sz") + code
+    return ("sh" if code.startswith(("5", "6", "9")) else "sz") + code
 
 
 def fetch_quotes(codes):
@@ -38,6 +38,7 @@ def fetch_quotes(codes):
         for k in range(TRIES):
             try:
                 r = requests.get(URL + ",".join(part), headers=HEADERS, timeout=20)
+                r.raise_for_status()
                 r.encoding = "gbk"
                 for m in re.finditer(r'hq_str_(\w+)="([^"]*)"', r.text):
                     f = m.group(2).split(",")
@@ -54,25 +55,27 @@ def _row(f, day, df):
     """校验行情并生成新行；不合格返回 (None, 原因)"""
     if f is None:
         return None, "行情里没有"
+    if df is None or df.empty:
+        return None, "本地数据为空"
     if f[30] != day:
         return None, f"日期不对：行情是 {f[30]}"
     if f[31] < "15:00:00":
         return None, f"还没收盘：{f[31]}"
     try:
-        o, pc, c, h, l, v = (float(f[i]) for i in (1, 2, 3, 4, 5, 8))
+        o, pc, c, h, l, vol = (float(f[i]) for i in (1, 2, 3, 4, 5, 8))
     except ValueError:
         return None, "字段无法解析"
-    if min(o, pc, c, h, l) <= 0 or v <= 0:
+    if min(o, pc, c, h, l) <= 0 or vol <= 0:
         return None, "停牌或无成交"
     last = df.iloc[-1]
     close_last = float(last["收盘"])
     is_hfq = "复权" in df.columns and str(last.get("复权")) == "hfq"
     rc = None
     if "原始收盘" in df.columns:
-        v = last.get("原始收盘")
+        raw_val = last.get("原始收盘")
         try:
-            v = float(v) if pd.notna(v) else 0.0
-            rc = v if v > 0 else None
+            raw_f = float(raw_val) if pd.notna(raw_val) else 0.0
+            rc = raw_f if raw_f > 0 else None
         except (TypeError, ValueError):
             rc = None
     if rc is None:
@@ -89,13 +92,13 @@ def _row(f, day, df):
     if is_hfq:
         offset = close_last - rc
         new = {"日期": day, "开盘": round(o + offset, 6), "最高": round(h + offset, 6),
-               "最低": round(l + offset, 6), "收盘": round(c + offset, 6), "成交量": int(v)}
+               "最低": round(l + offset, 6), "收盘": round(c + offset, 6), "成交量": int(vol)}
         if "原始收盘" in df.columns:
             new["原始收盘"] = c
     else:
         # 无复权（复权列为 none 或缺列）时直接存原始价
         new = {"日期": day, "开盘": round(o, 6), "最高": round(h, 6),
-               "最低": round(l, 6), "收盘": round(c, 6), "成交量": int(v)}
+               "最低": round(l, 6), "收盘": round(c, 6), "成交量": int(vol)}
         if "原始收盘" in df.columns:
             new["原始收盘"] = c
 
@@ -118,8 +121,8 @@ def append_today(target=None):
     day = (target or dt.date.today()).isoformat()
     d = dp.cfg.ETF_DATA_DIR
     res = {"added": [], "skip": {}}
-    need = {}
-    for fn in (os.listdir(d) if os.path.isdir(d) else []):
+    latest = {}
+    for fn in sorted(os.listdir(d) if os.path.isdir(d) else []):
         if not fn.endswith(".csv"):
             continue
         p = os.path.join(d, fn)
@@ -127,8 +130,19 @@ def append_today(target=None):
             df = pd.read_csv(p, encoding="utf-8-sig")
         except Exception:
             continue
-        if len(df) and str(df["日期"].iloc[-1])[:10] < day:
-            need[fn.split("_")[0]] = (p, df)
+        if df.empty or "日期" not in df.columns:
+            continue
+        d_str = df["日期"].astype(str).str[:10]
+        if not d_str.is_monotonic_increasing:
+            df = df.assign(_d=d_str).sort_values("_d").drop(columns=["_d"]).reset_index(drop=True)
+            d_str = df["日期"].astype(str).str[:10]
+        last_day = str(d_str.iloc[-1])
+        code = fn[:-4].split("_")[0]
+        mtime = os.path.getmtime(p)
+        prev = latest.get(code)
+        if prev is None or (last_day, mtime) > (prev[0], prev[1]):
+            latest[code] = (last_day, mtime, p, df)
+    need = {code: (p, df) for code, (last_day, _mt, p, df) in latest.items() if last_day < day}
     if not need:
         return res, f"快照补当天 {day}：本地都已有，不用补"
     q = fetch_quotes(sorted(need))

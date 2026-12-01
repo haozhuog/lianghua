@@ -27,13 +27,24 @@ for line in open(sys.argv[1], encoding="utf-8"):
 
 need = {c for a, b, _ in pairs for c in (a, b)}
 close = {}
-for path in glob.glob(os.path.join(D, "*.csv")):
-    code = os.path.basename(path).split("_")[0]
-    if code in need and code not in close:
-        df = pd.read_csv(path, encoding="utf-8-sig", usecols=["日期", "收盘"])
-        df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
-        close[code] = (df.dropna().drop_duplicates("日期")
-                       .set_index("日期")["收盘"].astype(float).sort_index())
+close_meta = {}
+for path in sorted(glob.glob(os.path.join(D, "*.csv"))):
+    code = os.path.basename(path)[:-4].split("_")[0]
+    if code not in need:
+        continue
+    df = pd.read_csv(path, encoding="utf-8-sig", usecols=["日期", "收盘"])
+    df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
+    s = (df.dropna().drop_duplicates("日期")
+         .set_index("日期")["收盘"].astype(float).sort_index())
+    if s.empty:
+        continue
+    key = (s.index[-1], os.path.getmtime(path))
+    if code not in close_meta or key > close_meta[code]:
+        close_meta[code] = key
+        close[code] = s
+missing = sorted(need - set(close))
+if missing:
+    raise FileNotFoundError(f"缺少标的收盘数据: {', '.join(missing)}")
 px = pd.DataFrame(close).sort_index()
 px_ff = px.ffill()
 
@@ -93,11 +104,13 @@ for dt in sorted(set(px.index)):
             if reason:
                 p = px_ff.at[dt, held]
                 proceeds = p * shares
-                cash += proceeds - fee(proceeds)
-                pnl = cash - pos["eq0"]
+                sfee = fee(proceeds)
+                cash += proceeds - sfee
+                pnl = (proceeds - sfee) - pos["cost"]
                 trades.append({"in": pos["date"], "out": dt, "bars": pos["bars"],
                                "pair": pos["pair"], "pnl": pnl,
-                               "ret": pnl / pos["eq0"], "why": reason})
+                               "ret": pnl / pos["cost"] if pos["cost"] > 0 else 0.0,
+                               "why": reason})
                 shares, held, pos = 0.0, None, None
         if pos is not None:
             pos["bars"] += 1
@@ -110,15 +123,14 @@ for dt in sorted(set(px.index)):
         for ca, cb, tag in pairs:
             inf = info[(ca, cb)]
             zv = inf["z"].get(dt)
-            prev = inf["z"][inf["z"].index < dt]
-            if zv is None or not np.isfinite(zv) or prev.empty:
+            i = inf["pos"].get(dt)
+            if zv is None or not np.isfinite(zv) or i is None or i <= 0:
                 continue
-            zp = prev.iloc[-1]
+            zp = inf["z"].iloc[i - 1]
             if not np.isfinite(zp):
                 continue
             if abs(zv) >= Z_IN and abs(zp) < Z_IN and abs(zv) < Z_DIE:
-                i = inf["pos"].get(dt)
-                hl = hl_at(inf["dev"], i) if i is not None else None
+                hl = hl_at(inf["dev"], i)
                 if hl is None:
                     skipped_hl += 1
                     continue                     # 当日估不出合格半衰期 -> 实盘也不会出手
@@ -128,14 +140,23 @@ for dt in sorted(set(px.index)):
             cands.sort(reverse=True)
             _, pair, buy, zv, cap, hl = cands[0]
             p = px_ff.at[dt, buy]
-            lots = int(cash // (p * 100))
-            if lots >= 1:
-                sh = lots * 100
-                amt = p * sh
-                cash -= amt + fee(amt)
-                shares, held = sh, buy
-                pos = {"pair": pair, "date": dt, "bars": 0, "eq0": cash + shares * p,
-                       "cap": cap, "hl": hl}
+            if np.isfinite(p) and p > 0:
+                lots = int(cash // (p * 100))
+                while lots >= 1:
+                    sh = lots * 100
+                    amt = p * sh
+                    if amt + fee(amt) <= cash + 1e-9:
+                        break
+                    lots -= 1
+                if lots >= 1:
+                    sh = lots * 100
+                    amt = p * sh
+                    bfee = fee(amt)
+                    cash -= amt + bfee
+                    shares, held = sh, buy
+                    pos = {"pair": pair, "date": dt, "bars": 0,
+                           "cost": amt + bfee, "buy_fee": bfee,
+                           "cap": cap, "hl": hl}
     curve.append((dt, cash + shares * (px_ff.at[dt, held] if held else 0.0)))
 
 t = pd.DataFrame(trades)
@@ -144,8 +165,8 @@ if t.empty:
     print("无交易")
     sys.exit(0)
 eq = eq[eq.index >= START]
-yrs = (eq.index[-1] - eq.index[0]).days / 365
-ann = (eq.iloc[-1] / CAPITAL0) ** (1 / yrs) - 1
+yrs = max((eq.index[-1] - eq.index[0]).days / 365, 1e-9)
+ann = (eq.iloc[-1] / CAPITAL0) ** (1 / yrs) - 1 if eq.iloc[-1] > 0 else -1.0
 dd = (eq / eq.cummax() - 1).min()
 calmar = ann / abs(dd) if dd < 0 else float("nan")
 prof = float(t.pnl[t.pnl > 0].sum())

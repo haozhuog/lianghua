@@ -59,6 +59,8 @@ def make_plan(price, atr, ma20, capital=None):
     if not (price > 0 and atr > 0 and ma20 > price):
         return None
     sh = int(capital // (price * 100)) * 100
+    while sh >= 100 and (price * sh + fee(price * sh)) > capital + 1e-9:
+        sh -= 100
     if sh < 100:
         return {"shares": 0}
     stop_dist = min(max(STOP_ATR * atr, price * STOP_MIN_PCT / 100.0),
@@ -66,7 +68,7 @@ def make_plan(price, atr, ma20, capital=None):
     stop = round(price - stop_dist, 3)
     target = round(min(ma20, price + TARGET_ATR * atr,
                        price * (1 + TARGET_MAX_PCT / 100.0)), 3)
-    if target <= price:
+    if target <= price or target <= round(price, 3):
         return None
     amt = price * sh
     bf = fee(amt)

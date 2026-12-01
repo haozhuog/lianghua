@@ -30,7 +30,9 @@
 """
 import datetime as dt
 import json
+import math
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -41,8 +43,34 @@ from config import settings as cfg
 from core import strategy2 as s2
 
 DIR = os.path.join(getattr(cfg, "DATA_DIR", "data"), "holdings")
-FILE = os.path.join(DIR, "holdings.json")
-CLOSED = os.path.join(DIR, "closed.json")
+_INIT_FILE = os.path.join(DIR, "holdings.json")
+_INIT_CLOSED = os.path.join(DIR, "closed.json")
+FILE = _INIT_FILE
+CLOSED = _INIT_CLOSED
+
+
+def _file():
+    if FILE != _INIT_FILE:
+        return FILE
+    return os.path.join(getattr(cfg, "DATA_DIR", "data"), "holdings", "holdings.json")
+
+
+def _closed_file():
+    if CLOSED != _INIT_CLOSED:
+        return CLOSED
+    return os.path.join(getattr(cfg, "DATA_DIR", "data"), "holdings", "closed.json")
+
+
+def _parse_day(day):
+    if day is None or day == "":
+        return dt.date.today().strftime("%Y-%m-%d")
+    s = str(day).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise ValueError(f"日期格式错误（需 YYYY-MM-DD）: {day}")
+    try:
+        return dt.date.fromisoformat(s).isoformat()
+    except ValueError as e:
+        raise ValueError(f"无效日期: {day}") from e
 
 
 # ============ 台账读写 ============
@@ -66,56 +94,110 @@ def _save(path, d):
 
 
 def load_holdings():
-    return _load(FILE)
+    return _load(_file())
 
 
 def load_closed():
-    return _load(CLOSED)
+    return _load(_closed_file())
 
 
 # ============ 买卖登记 ============
 def buy(code, price, shares, day=None, note="", name="", plan=None):
     """登记买入。plan 可留空，后面 --check 会用 strategy2.make_plan 补"""
-    d = load_holdings()
+    code = str(code or "").strip()
+    if not code:
+        return False, "代码不能为空"
+    if isinstance(price, bool):
+        return False, "买入价必须大于 0"
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return False, f"买入价无效: {price}"
+    if not math.isfinite(px) or px <= 0 or round(px, 3) <= 0:
+        return False, "买入价必须大于 0"
+    if isinstance(shares, bool):
+        return False, "份额必须是大于 0 的整数"
+    try:
+        sh_f = float(shares)
+    except (TypeError, ValueError):
+        return False, f"份额无效: {shares}"
+    if not math.isfinite(sh_f) or sh_f <= 0 or sh_f != int(sh_f):
+        return False, "份额必须是大于 0 的整数"
+    sh = int(sh_f)
+    try:
+        day = _parse_day(day)
+    except ValueError as e:
+        return False, str(e)
+    if plan is not None and not isinstance(plan, dict):
+        return False, "plan 必须是字典"
+
+    file_path = _file()
+    d = _load(file_path)
     if code in d and d[code].get("status") == "holding":
         return False, "%s 已在持仓中，先 --sell 再买" % code
-    day = day or dt.date.today().strftime("%Y-%m-%d")
     d[code] = {
         "code": code, "name": name or code,
-        "buy_price": round(float(price), 3), "buy_date": day,
-        "shares": int(shares), "notes": note, "status": "holding",
+        "buy_price": round(px, 3), "buy_date": day,
+        "shares": sh, "notes": note, "status": "holding",
         "plan": plan or {},
         "added_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    _save(FILE, d)
-    return True, "已登记买入 %s %.3f × %d 股（%s）" % (code, price, shares, day)
+    _save(file_path, d)
+    return True, "已登记买入 %s %.3f × %d 股（%s）" % (code, px, sh, day)
 
 
 def sell(code, price=None, day=None, note=""):
     """登记卖出，移入 closed.json"""
-    d = load_holdings()
+    code = str(code or "").strip()
+    if not code:
+        return False, "代码不能为空"
+    try:
+        day = _parse_day(day)
+    except ValueError as e:
+        return False, str(e)
+    sell_px = None
+    if price is not None and price != "":
+        if isinstance(price, bool):
+            return False, "卖出价必须大于 0"
+        try:
+            sell_px = float(price)
+        except (TypeError, ValueError):
+            return False, f"卖出价无效: {price}"
+        if not math.isfinite(sell_px) or sell_px <= 0 or round(sell_px, 3) <= 0:
+            return False, "卖出价必须大于 0"
+
+    file_path = _file()
+    closed_path = _closed_file()
+    d = _load(file_path)
     if code not in d:
         return False, "%s 不在持仓中" % code
     h = d.pop(code)
-    day = day or dt.date.today().strftime("%Y-%m-%d")
     h["status"] = "closed"
     h["sell_date"] = day
-    h["sell_price"] = round(float(price), 3) if price else None
+    h["sell_price"] = round(sell_px, 3) if sell_px is not None else None
     h["sell_note"] = note
-    if price:
-        cost = h["buy_price"] * h["shares"]
-        gain = (float(price) - h["buy_price"]) * h["shares"]
-        fee = max(cost * s2.FEE_RATE, s2.MIN_FEE) + max(float(price) * h["shares"] * s2.FEE_RATE, s2.MIN_FEE)
+    if sell_px is not None:
+        buy_px = float(h.get("buy_price") or 0)
+        sh = int(h.get("shares") or 0)
+        cost = buy_px * sh
+        gain = (sell_px - buy_px) * sh
+        fee = (max(cost * s2.FEE_RATE, s2.MIN_FEE) + max(sell_px * sh * s2.FEE_RATE, s2.MIN_FEE)) if sh > 0 else 0.0
         h["pnl_amount"] = round(gain - fee, 2)
         # 口径统一：pnl_amount 已扣双边佣金，pnl_pct 也要扣，否则两个数对不上
-        h["pnl_pct"] = round((gain - fee) / cost * 100, 3) if cost else None
-        h["pnl_pct_gross"] = round((float(price) / h["buy_price"] - 1) * 100, 3)
-    _save(FILE, d)
-    c = load_closed()
-    c[code + "@" + h["buy_date"]] = h
-    _save(CLOSED, c)
+        h["pnl_pct"] = round((gain - fee) / cost * 100, 3) if cost > 0 else None
+        h["pnl_pct_gross"] = round((sell_px / buy_px - 1) * 100, 3) if buy_px > 0 else None
+    _save(file_path, d)
+    c = _load(closed_path)
+    base_key = f"{code}@{h['buy_date']}"
+    key = base_key
+    seq = 2
+    while key in c:
+        key = f"{base_key}#{seq}"
+        seq += 1
+    c[key] = h
+    _save(closed_path, c)
     return True, "已登记卖出 %s（%s）%s" % (
-        code, day, ("%.3f" % price) if price else "未填价格")
+        code, day, ("%.3f" % sell_px) if sell_px is not None else "未填价格")
 
 
 # ============ 离场判定 ============
@@ -171,9 +253,13 @@ def check_one(code, h, data_dict):
     if pd.isna(atr_now) or atr_now <= 0:
         return {"code": code, "error": "%s ATR 计算失败" % code}
 
-    buy_price = float(h["buy_price"])
+    buy_price = float(h.get("buy_price") or 0)
+    if buy_price <= 0:
+        return {"code": code, "error": "%s 买入价无效（<=0）" % code}
     buy_day = str(h["buy_date"])[:10]
     shares = int(h.get("shares") or 0)
+    if shares <= 0:
+        return {"code": code, "error": "%s 持仓份额无效（<=0）" % code}
 
     # 基准锁定买入当日（与 strategy2.make_plan 一致）
     row_buy = _row_on(ind, buy_day)
@@ -277,7 +363,10 @@ def check_all(data_dict=None):
     for code, h in hs.items():
         if h.get("status") != "holding":
             continue
-        out.append(check_one(code, h, data_dict))
+        try:
+            out.append(check_one(code, h, data_dict))
+        except Exception as e:
+            out.append({"code": code, "error": f"{code} 检查失败: {e}"})
     return out
 
 

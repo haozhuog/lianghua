@@ -18,8 +18,8 @@ from config import settings as cfg
 
 # ==================== 复权因子处理 ====================
 
-def get_sina_adjust_factors(symbol, kind="qfq"):
-    """获取新浪复权因子序列，返回 {日期字符串: 因子}"""
+def _fetch_sina_adjust_factors(symbol, kind="qfq"):
+    """获取新浪复权因子序列，返回 ({日期字符串: 因子}, ok)"""
     if symbol.startswith(("5", "6", "9")):
         sina_symbol = "sh" + symbol
     else:
@@ -31,19 +31,21 @@ def get_sina_adjust_factors(symbol, kind="qfq"):
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://finance.sina.com.cn/"
         }, timeout=10)
+        if r.status_code == 404:
+            return {}, True
         r.raise_for_status()
     except Exception:
-        return {}
+        return {}, False
 
     text = r.text
     brace = text.find("{")
     if brace < 0:
-        return {}
+        return {}, False
 
     try:
         data, _ = json.JSONDecoder().raw_decode(text[brace:])
     except Exception:
-        return {}
+        return {}, False
 
     factors = {}
     for item in data.get("data", []):
@@ -54,6 +56,12 @@ def get_sina_adjust_factors(symbol, kind="qfq"):
                 factors[d] = float(u)
             except Exception:
                 continue
+    return factors, True
+
+
+def get_sina_adjust_factors(symbol, kind="qfq"):
+    """获取新浪复权因子序列，返回 {日期字符串: 因子}"""
+    factors, _ = _fetch_sina_adjust_factors(symbol, kind=kind)
     return factors
 
 
@@ -94,9 +102,16 @@ _SINA_UA = {
 
 
 def _ssl_ctx(level=1):
-    """放行弱证书的 SSL 上下文（新浪部分站点证书密钥过短，OpenSSL 3 默认拒绝）"""
+    """放行弱密码套件但保留证书与主机名校验的 SSL 上下文（OpenSSL 3 兼容用）"""
     import ssl
     c = ssl.create_default_context()
+    try:
+        import certifi
+        c.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    c.check_hostname = True
+    c.verify_mode = ssl.CERT_REQUIRED
     try:
         c.set_ciphers(f"DEFAULT@SECLEVEL={level}")
     except Exception:
@@ -104,14 +119,33 @@ def _ssl_ctx(level=1):
     return c
 
 
+class _TLSLevelAdapter(requests.adapters.HTTPAdapter):
+    """为 requests 挂载自定义 SSLContext（同时保持 TLS 证书验证开启）"""
+    def __init__(self, ssl_context, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(*args, **kwargs)
+
+
 def _etf_names_from_sina():
     """备用源：新浪 json_v2 接口，返回 {代码: 名称}"""
     url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
            "Market_Center.getHQNodeData?page=1&num=5000&sort=symbol&asc=1"
            "&node=etf_hq_fund&symbol=&_s_r_a=page")
-    for verify in (True, _ssl_ctx(1), False):
+
+    def _get(use_seclevel1=False):
+        if not use_seclevel1:
+            return requests.get(url, headers=_SINA_UA, timeout=10)
+        s = requests.Session()
+        s.mount("https://", _TLSLevelAdapter(_ssl_ctx(1)))
+        return s.get(url, headers=_SINA_UA, timeout=10)
+
+    for use_seclevel1 in (False, True):
         try:
-            r = requests.get(url, headers=_SINA_UA, timeout=10, verify=verify)
+            r = _get(use_seclevel1=use_seclevel1)
             r.raise_for_status()
             rows = r.json()
             if not isinstance(rows, list):
@@ -166,7 +200,7 @@ def fetch_sina_raw(symbol):
         sina_symbol = "sz" + symbol
 
     df = ak.fund_etf_hist_sina(symbol=sina_symbol)
-    if df.empty:
+    if df is None or df.empty:
         return None
 
     df = df.rename(columns={
@@ -192,15 +226,19 @@ def fetch_sina(symbol):
     if df is None or df.empty:
         return None, False
 
-    try:
-        factors = get_sina_adjust_factors(symbol, kind="hfq")
-        if factors:
-            hfq_df = apply_adjustment(df, factors, kind="hfq")
-            hfq_df["原始收盘"] = df["收盘"].values
-            return hfq_df, True
-    except Exception:
-        pass
+    for k in range(3):
+        factors, ok = _fetch_sina_adjust_factors(symbol, kind="hfq")
+        if ok:
+            if factors:
+                hfq_df = apply_adjustment(df, factors, kind="hfq")
+                hfq_df["原始收盘"] = df["收盘"].values
+                return hfq_df, True
+            df["原始收盘"] = df["收盘"]
+            return df, True
+        if k < 2:
+            time.sleep(0.5 * (k + 1))
 
+    print(f"  [警告] {symbol} 复权因子获取失败，暂按不复权保存")
     df["原始收盘"] = df["收盘"]
     return df, False
 
@@ -340,8 +378,10 @@ def get_dynamic_etf_list(top_n=None, use_cache=True, return_source=False):
         codes = full[:top_n]
 
         if len(codes) >= 50:
-            with open(cache_file, "w", encoding="utf-8") as f:
+            tmp = cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"date": today, "codes": full, "full": True}, f, ensure_ascii=False)
+            os.replace(tmp, cache_file)
             print(f"  [数据来源] 新浪实时行情前 {len(codes)} 只")
             return (codes, "sina") if return_source else codes
         else:
@@ -356,7 +396,7 @@ def get_dynamic_etf_list(top_n=None, use_cache=True, return_source=False):
 
 
 
-def clean_data(df):
+def clean_data(df, ref_date=None):
     """严格清洗 + 断崖修正"""
     if df is None or df.empty:
         return None
@@ -374,11 +414,19 @@ def clean_data(df):
     df = df.drop_duplicates(subset="日期", keep="last")
     df = df.sort_values("日期").reset_index(drop=True)
 
-    if df[required].isnull().any().any():
+    # 先按 START_DATE 截取，再校验长度与缺口
+    start_dt = pd.to_datetime(cfg.START_DATE)
+    df = df[df["日期"] >= start_dt].reset_index(drop=True)
+    if df.empty:
         return None
 
     price_cols = ["开盘", "最高", "最低", "收盘"]
-    if (df[price_cols] <= 0).any().any():
+    for col in price_cols + ["成交量"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if df[required].isnull().any().any():
+        return None
+
+    if (df[price_cols] <= 0).any().any() or not np.isfinite(df[price_cols].to_numpy(float)).all():
         return None
 
     # ===== 先修正断崖（在长度检查之前）=====
@@ -403,15 +451,16 @@ def clean_data(df):
     if large_gaps / len(df) > cfg.MAX_GAP_RATIO:
         return None
 
-    # 最后日期
+    # 最后日期（未传基准日期时按工作日计算，避免春节/国庆长假误判全库过期）
     last_date = df["日期"].iloc[-1]
-    days_since = (pd.Timestamp.now().normalize() - last_date).days
+    if ref_date is not None:
+        days_since = (pd.Timestamp(ref_date).normalize() - last_date.normalize()).days
+    else:
+        today_d = datetime.date.today()
+        last_d = last_date.date()
+        days_since = int(np.busday_count(last_d, today_d)) if last_d <= today_d else 0
     if days_since > cfg.MAX_LAST_DAYS:
         return None
-
-    # 按 START_DATE 截取
-    start_dt = pd.to_datetime(cfg.START_DATE)
-    df = df[df["日期"] >= start_dt].reset_index(drop=True)
 
     return df
 
@@ -454,6 +503,13 @@ def load_all_clean():
                 result[code] = df
         except Exception:
             pass
+    if result:
+        # 剔除相对市场最新交易日明显停牌/退市滞后的个别标的
+        market_last = max(d["日期"].iloc[-1] for d in result.values())
+        result = {
+            c: d for c, d in result.items()
+            if (market_last - d["日期"].iloc[-1]).days <= cfg.MAX_LAST_DAYS
+        }
     return result
 
 
@@ -498,10 +554,17 @@ def refresh_all_local():
                 os.replace(tmp, path)
                 ok += 1
             else:
-                # 不合格 → 至少修正断崖后保存为 raw
+                # 不合格 → 过滤无效价格并修正断崖后保存为 raw
                 df2 = df.copy()
                 df2["日期"] = _pd.to_datetime(df2["日期"].astype(str).str[:10], errors="coerce")
-                df2 = df2.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+                df2 = df2.dropna(subset=["日期"]).drop_duplicates(subset="日期", keep="last")
+                for col in ("开盘", "最高", "最低", "收盘"):
+                    if col in df2.columns:
+                        df2[col] = _pd.to_numeric(df2[col], errors="coerce")
+                if all(c in df2.columns for c in ("开盘", "最高", "最低", "收盘")):
+                    df2 = df2.dropna(subset=["开盘", "最高", "最低", "收盘"])
+                    df2 = df2[(df2[["开盘", "最高", "最低", "收盘"]] > 0).all(axis=1)]
+                df2 = df2.sort_values("日期").reset_index(drop=True)
                 df2 = fix_breaks(df2)
                 df2["日期"] = df2["日期"].dt.strftime("%Y-%m-%d")
                 if adj_value is not None:
@@ -524,32 +587,43 @@ def fix_breaks(df, threshold_low=0.6, threshold_high=1.6):
     修正前复权数据的断崖（份额折算/分红造成）
     不管间隔多少天，都按价格比值异常处理
     """
-    if df is None or df.empty:
+    if df is None or df.empty or "日期" not in df.columns or "收盘" not in df.columns:
         return df
 
     df = df.copy()
-    df["日期"] = pd.to_datetime(df["日期"])
-    df = df.sort_values("日期").reset_index(drop=True)
+    df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
+    df = df.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+    if len(df) < 2:
+        return df
 
-    price_cols = ["开盘", "最高", "最低", "收盘"]
-    fixed_count = 0
+    price_cols = [c for c in ("开盘", "最高", "最低", "收盘") if c in df.columns]
+    for col in price_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "原始收盘" in df.columns:
+        df["原始收盘"] = pd.to_numeric(df["原始收盘"], errors="coerce")
 
     for _ in range(50):
-        ratio = df["收盘"] / df["收盘"].shift(1)
-        mask = (ratio < threshold_low) | (ratio > threshold_high)
+        c = df["收盘"]
+        prev_c = c.shift(1)
+        valid = (c > 0) & (prev_c > 0) & np.isfinite(c) & np.isfinite(prev_c)
+        ratio = pd.Series(np.nan, index=df.index, dtype=float)
+        ratio[valid] = c[valid] / prev_c[valid]
+        mask = valid & ((ratio < threshold_low) | (ratio > threshold_high))
         if not mask.any():
             break
 
-        idx = df[mask].index[-1]
-        factor = df["收盘"].iloc[idx] / df["收盘"].iloc[idx - 1]
+        idx = int(df[mask].index[-1])
+        if idx <= 0:
+            break
+        factor = float(df["收盘"].iloc[idx] / df["收盘"].iloc[idx - 1])
+        if not (np.isfinite(factor) and factor > 0):
+            break
 
         # 断崖前的所有 OHLC 乘以 factor（让整段连续）
         for col in price_cols:
             df.loc[:idx - 1, col] = df.loc[:idx - 1, col] * factor
         if "原始收盘" in df.columns:
             df.loc[:idx - 1, "原始收盘"] = df.loc[:idx - 1, "原始收盘"] * factor
-
-        fixed_count += 1
 
     return df
 
@@ -564,50 +638,83 @@ def to_qfq(hfq_df):
     if "原始收盘" not in hfq_df.columns:
         return hfq_df
 
-    latest_hfq = hfq_df["收盘"].iloc[-1]
-    latest_raw = hfq_df["原始收盘"].iloc[-1]
-    if latest_hfq <= 0 or latest_raw <= 0:
+    latest_hfq = pd.to_numeric(hfq_df["收盘"].iloc[-1], errors="coerce")
+    latest_raw = pd.to_numeric(hfq_df["原始收盘"].iloc[-1], errors="coerce")
+    if pd.isna(latest_hfq) or pd.isna(latest_raw) or latest_hfq <= 0 or latest_raw <= 0:
         return hfq_df
-    offset = latest_hfq - latest_raw          # 累计分红总额（元），加法口径
+    offset = float(latest_hfq) - float(latest_raw)   # 累计分红总额（元），加法口径
 
     qfq_df = hfq_df.copy()
     for col in ["开盘", "最高", "最低", "收盘"]:
-        qfq_df[col] = hfq_df[col] - offset
+        qfq_df[col] = pd.to_numeric(hfq_df[col], errors="coerce") - offset
     return qfq_df
 
 
 def get_qfq_display(symbol, hfq_df):
     """
-    获取展示用前复权数据（缓存优先，但缓存过期则重算）
-    缓存过期判断：hfq 最后日期 > 缓存最后日期
+    获取展示用前复权数据（缓存优先，但缓存过期或内容不一致则重算）
+    缓存命中条件：最后日期、行数、首末前复权收盘价均与 hfq_df 一致
     """
     cache_dir = os.path.join(cfg.CACHE_DIR, "qfq")
     os.makedirs(cache_dir, exist_ok=True)
     cache_file = os.path.join(cache_dir, f"{symbol}.csv")
 
-    # hfq 最新日期
+    hfq_first = None
     hfq_last = None
+    expected_last = None
+    expected_first = None
     if hfq_df is not None and not hfq_df.empty:
+        hfq_first = str(hfq_df["日期"].iloc[0])[:10]
         hfq_last = str(hfq_df["日期"].iloc[-1])[:10]
+        if "原始收盘" in hfq_df.columns:
+            try:
+                lh = float(hfq_df["收盘"].iloc[-1])
+                lr = float(hfq_df["原始收盘"].iloc[-1])
+                fh = float(hfq_df["收盘"].iloc[0])
+                if lh > 0 and lr > 0 and fh > 0:
+                    expected_last = lr
+                    expected_first = fh - (lh - lr)
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                expected_first = float(hfq_df["收盘"].iloc[0])
+                expected_last = float(hfq_df["收盘"].iloc[-1])
+            except (TypeError, ValueError):
+                pass
 
     # 尝试读缓存
-    if os.path.exists(cache_file):
+    if os.path.exists(cache_file) and hfq_df is not None and not hfq_df.empty:
         try:
             cached = pd.read_csv(cache_file)
+            cache_first = str(cached["日期"].iloc[0])[:10] if not cached.empty else None
             cache_last = str(cached["日期"].iloc[-1])[:10] if not cached.empty else None
-            # 缓存比 hfq 新（或一样）→ 用缓存
-            if cache_last and hfq_last and cache_last >= hfq_last:
+            hit = (
+                cache_first == hfq_first
+                and cache_last == hfq_last
+                and len(cached) == len(hfq_df)
+            )
+            if hit and expected_last is not None:
+                c_last = float(cached["收盘"].iloc[-1])
+                c_first = float(cached["收盘"].iloc[0])
+                hit = abs(c_last - expected_last) < 1e-4 and abs(c_first - expected_first) < 1e-4
+            if hit:
                 return cached
-            # 否则缓存过期，重算
         except Exception:
             pass
 
-    # 重算
+    # 重算并原子写盘
     qfq_df = to_qfq(hfq_df)
+    tmp = cache_file + ".tmp"
     try:
-        qfq_df.to_csv(cache_file, index=False, encoding="utf-8-sig")
+        qfq_df.to_csv(tmp, index=False, encoding="utf-8-sig")
+        os.replace(tmp, cache_file)
     except Exception:
-        pass
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
     return qfq_df
 
 

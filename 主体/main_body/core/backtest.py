@@ -129,15 +129,16 @@ def load_panel(data_dir: str | None = None, p: Params | None = None) -> Panel:
     if not files:
         raise FileNotFoundError(f"没有找到数据文件: {data_dir}")
 
-    frames, skipped_raw, skipped_bad = [], 0, []
+    selected = {}
+    skipped_raw, skipped_bad = 0, []
     for path in files:
-        code = os.path.basename(path).split("_")[0]
+        code = os.path.basename(path)[:-4].split("_")[0]
         try:
             df = pd.read_csv(path)
         except Exception:
             skipped_bad.append(code)
             continue
-        if not all(c in df.columns for c in REQUIRED):
+        if df.empty or not all(c in df.columns for c in REQUIRED):
             skipped_bad.append(code)
             continue
         if p.exclude_raw and "清洗" in df.columns:
@@ -151,7 +152,12 @@ def load_panel(data_dir: str | None = None, p: Params | None = None) -> Panel:
             skipped_bad.append(code)
             continue
         df["代码"] = code
-        frames.append(df)
+        key = (df["日期"].iloc[-1], os.path.getmtime(path))
+        prev = selected.get(code)
+        if prev is None or key > prev[0]:
+            selected[code] = (key, df)
+
+    frames = [v[1] for _, v in sorted(selected.items())]
 
     if not frames:
         raise RuntimeError("没有任何可用数据文件")
@@ -286,7 +292,11 @@ def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> di
     slip = p.slippage_bps / 10000.0
 
     open_m, high_m, low_m, close_m = panel.open, panel.high, panel.low, panel.close
-    ma20_m = panel.close.rolling(20).mean()
+    # 移动止盈用「前一个有效交易日收盘的 MA20」，避免用当日收盘偷看未来（并跳过联合日历停牌 NaN）
+    ma20_prev_by_code = {
+        c: close_m[c].dropna().rolling(20).mean().shift(1)
+        for c in panel.codes
+    } if p.target_mode == "trailing" else {}
 
     def _px(mat, code, d):
         try:
@@ -308,10 +318,12 @@ def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> di
                 if o < pending["target"]:          # 次日开盘已达到目标 → 放弃买入
                     px = o * (1 + slip)
                     shares = int(cash // (px * 100)) * 100
+                    while shares >= 100 and (px * shares + _fee(px * shares, p)) > cash + 1e-9:
+                        shares -= 100
                     if shares >= 100:
                         amt = px * shares
                         fee = _fee(amt, p)
-                        if amt + fee <= cash:
+                        if amt + fee <= cash + 1e-9:
                             buy_fee = fee
                             atr0 = pending["atr"]
                             stop = px - p.stop_atr * atr0
@@ -337,11 +349,12 @@ def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> di
                     and pos.last_close >= pos.be_trigger):
                 pos.stop = max(pos.stop, pos.be_price)
                 pos.be_moved = True
-            # 移动止盈：目标价随 MA20 上移
+            # 移动止盈：目标价随上一交易日 MA20 上移，避免当日收盘价未来函数
             if p.target_mode == "trailing":
-                m20 = _px(ma20_m, code, d)
-                if not np.isnan(m20) and m20 > pos.target:
-                    pos.target = m20
+                s_ma20 = ma20_prev_by_code.get(code)
+                m20 = s_ma20.get(d, np.nan) if s_ma20 is not None else np.nan
+                if pd.notna(m20) and float(m20) > pos.target:
+                    pos.target = float(m20)
 
             exit_px, reason = None, ""
             # 止损：跳空低开按开盘价，否则按止损价
