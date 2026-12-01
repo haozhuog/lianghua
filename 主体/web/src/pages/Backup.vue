@@ -127,7 +127,7 @@ onMounted(load)
         <div class="row" style="margin-bottom: 10px">
           <span class="dim mono">{{ dir }}</span>
           <span class="grow"></span>
-          <span class="dim">保留最近 {{ keepLatest }} 份</span>
+          <span class="dim">创建备份时自动保留最近 {{ keepLatest }} 份，超出后清理最旧快照</span>
           <el-button type="primary" size="small" :disabled="store.running" @click="create">
             <el-icon><FolderAdd /></el-icon> 创建备份
           </el-button>
@@ -152,7 +152,7 @@ onMounted(load)
           </el-table-column>
         </el-table>
         <div class="dim" style="margin-top: 8px; font-size: 12px">
-          快照为 tar.gz，排除 data/、归档/、缓存与运行时目录；回档前会自动先做一份「回档前自动」快照。
+          快照为整个应用目录的 tar.gz，包含 data/（行情、缓存、台账）和 config/，排除 归档/、依赖、运行时与构建产物；回档前会自动先做一份「回档前自动」快照。
           外置硬盘曾出现 NTFS 损坏，建议快照与数据不放在同一物理盘，拔盘前务必「安全弹出」。
         </div>
       </el-tab-pane>
@@ -204,7 +204,7 @@ onMounted(load)
       <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 12px"
                 title="回档会用快照内容覆盖程序目录下的同名文件（回档前会自动创建一份新快照）。" />
       <el-radio-group v-model="restoreCodeOnly">
-        <el-radio :value="true">仅代码（跳过 data/ 数据目录）</el-radio>
+        <el-radio :value="true">仅代码与配置（跳过 data/ 数据目录）</el-radio>
         <el-radio :value="false">代码 + 数据</el-radio>
       </el-radio-group>
       <template #footer>

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import queue
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -55,7 +56,10 @@ def cancel_task(request: Request, task_id: str):
 async def task_events(request: Request, task_id: str):
     task = get_task(request, task_id)
     q = task.subscribe()
-    last = 0
+    try:
+        last = max(0, int(request.headers.get("last-event-id", "0")))
+    except (TypeError, ValueError):
+        last = 0
 
     def fmt(ev):
         return f"id: {ev['seq']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
@@ -65,6 +69,8 @@ async def task_events(request: Request, task_id: str):
         try:
             # 1) 先回放缓冲（断线重连）
             for ev in list(task.events):
+                if ev["seq"] <= last:
+                    continue
                 last = ev["seq"]
                 yield fmt(ev)
             if task.state in TERMINAL:
@@ -76,6 +82,11 @@ async def task_events(request: Request, task_id: str):
                     break
                 try:
                     ev = await asyncio.to_thread(q.get, True, 15)
+                except queue.Empty:
+                    if task.state in TERMINAL:
+                        break
+                    yield ": ping\n\n"
+                    continue
                 except Exception:
                     break
                 if ev is None:

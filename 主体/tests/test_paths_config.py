@@ -1,5 +1,7 @@
 import json
 import os
+import pathlib
+import subprocess
 import sys
 
 from config import app_paths
@@ -34,6 +36,21 @@ def test_app_config_roundtrip_and_bad_json(tmp_path, monkeypatch):
     with open(app_paths.config_file(), "w", encoding="utf-8") as f:
         f.write("{not json")
     assert app_paths.load_app_config()["capital"] is None
+
+
+def test_invalid_port_falls_back_on_import(tmp_path, monkeypatch):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "app_config.json").write_text('{"port": "abc"}', encoding="utf-8")
+    monkeypatch.setenv("QUANT_HOME", str(tmp_path))
+    assert app_paths.load_app_config()["port"] == 8765
+
+    main_body = pathlib.Path(__file__).resolve().parents[1] / "main_body"
+    env = {**os.environ, "QUANT_HOME": str(tmp_path), "PYTHONPATH": str(main_body)}
+    cp = subprocess.run(
+        [sys.executable, "-c", "from config import settings as s; print(s.DEFAULT_PORT)"],
+        cwd=str(main_body), env=env, capture_output=True, text=True, timeout=30)
+    assert cp.returncode == 0, cp.stderr
+    assert cp.stdout.strip() == "8765"
 
 
 def test_secret_file_roundtrip(tmp_path, monkeypatch):

@@ -51,6 +51,11 @@ def load_app_config():
             cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
     except Exception:
         pass
+    try:
+        port = int(cfg.get("port") or DEFAULTS["port"])
+    except (TypeError, ValueError):
+        port = DEFAULTS["port"]
+    cfg["port"] = port if 1024 <= port <= 65535 else DEFAULTS["port"]
     return cfg
 
 

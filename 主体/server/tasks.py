@@ -178,6 +178,14 @@ class TaskManager:
             self.cancel(t.id)
 
     def _run(self, task):
+        if task._cancel_requested:
+            task.state = "cancelled"
+            task.started_at = time.time()
+            task.finished_at = time.time()
+            task.log("[task] 已取消")
+            task._emit("state", task.snapshot())
+            self._finish(task)
+            return
         task.state = "running"
         task.started_at = time.time()
         task._emit("state", task.snapshot())
@@ -197,6 +205,11 @@ class TaskManager:
             self._finish(task)
             return
         task._proc = proc
+        if task._cancel_requested:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         try:
             for raw in proc.stdout:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")

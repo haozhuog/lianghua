@@ -129,7 +129,13 @@ def run_desktop(port=None, no_window=False):
             server.should_exit = True
         return 0
 
-    _open_window(url)
+    opened = _open_window(url)
+    if not opened:
+        try:
+            while t.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
     server.should_exit = True
     return 0
 

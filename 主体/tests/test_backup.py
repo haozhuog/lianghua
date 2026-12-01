@@ -70,6 +70,38 @@ def test_backup_api_crud(client, home, monkeypatch):
     assert client.delete(f"/api/backup/{name}").status_code == 404
 
 
+def test_prune_snapshots_keeps_latest(home):
+    bdir = home / "归档" / "backup"
+    bdir.mkdir(parents=True, exist_ok=True)
+    for day in range(1, 7):
+        (bdir / f"202601{day:02d}_120000.tar.gz").write_bytes(b"x")
+    assert bk.prune_snapshots(log=lambda *_a: None) == 1
+    names = {p.name for p in bdir.glob("*.tar.gz")}
+    assert len(names) == 5
+    assert "20260101_120000.tar.gz" not in names
+
+
+def test_backup_job_prunes_old_snapshots(client, home, monkeypatch):
+    monkeypatch.setattr(bk, "self_rel", lambda: None)
+    _seed(home)
+    bdir = home / "归档" / "backup"
+    bdir.mkdir(parents=True, exist_ok=True)
+    for day in range(1, 7):
+        (bdir / f"202601{day:02d}_120000.tar.gz").write_bytes(b"x")
+
+    r = client.post("/api/backup", json={"note": "自动保留"})
+    assert r.status_code == 200, r.text
+    task = wait_terminal(client.app.state.tasks.get(r.json()["id"]))
+    assert task.state == "done"
+
+    snaps = bk.list_snapshots()
+    assert len(snaps) == 5
+    names = {s["name"] for s in snaps}
+    assert "20260101_120000.tar.gz" not in names
+    assert "20260102_120000.tar.gz" not in names
+    assert any("自动保留" in name for name in names)
+
+
 def test_git_status_shape(client):
     d = client.get("/api/git/status").json()
     assert set(d) >= {"available", "path", "branch", "log", "status"}

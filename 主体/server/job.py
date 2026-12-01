@@ -21,6 +21,11 @@ from config import settings as cfg
 class JobContext:
     """job 内部的输出桥：log / progress / phase / result"""
 
+    def __init__(self):
+        self.failed = False
+        self.failure = None
+        self.results = []
+
     def log(self, msg=""):
         print(msg, flush=True)
 
@@ -35,6 +40,11 @@ class JobContext:
                                       ensure_ascii=False, default=str), flush=True)
 
     def result(self, data):
+        self.results.append(data)
+        if isinstance(data, dict) and data.get("ok") is False:
+            if not self.failed:
+                self.failure = str(data.get("message") or data.get("error") or "任务返回失败")
+            self.failed = True
         self.event("result", data)
 
 
@@ -75,9 +85,19 @@ def job_fetch_data(ctx, args):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     before = _count_local()
-    mod.update_data()
+    summary = _jsonable(mod.update_data() or {})
     after = _count_local()
-    ctx.result({"ok": True, "before": before, "after": after})
+    if not isinstance(summary, dict):
+        summary = {}
+    failed = summary.get("failed") or []
+    ok = bool(summary.get("ok", True))
+    message = ""
+    if not ok:
+        message = f"{len(failed)} 只抓取失败" if failed else "数据更新失败"
+        ctx.log(message)
+    ctx.result({"ok": ok, "message": message, "before": before, "after": after,
+                "failed": failed, "success": summary.get("success"),
+                "raw_saved": summary.get("raw_saved"), "stale": summary.get("stale")})
 
 
 def _count_local():
@@ -128,17 +148,24 @@ def job_strategy2(ctx, args):
         ctx.log("前向记录: " + msg)
     except Exception as e:
         ctx.log(f"[警告] 前向记录写入失败: {e}")
+    pushed = False
+    push_message = ""
     if push:
-        report.push(name, watch, rec, ms, msc)
+        pushed, push_message = report.push(name, watch, rec, ms, msc)
+        ctx.log("推送成功" if pushed else f"推送失败: {push_message}")
     else:
         ctx.log("已跳过微信推送（push=false）")
     try:
         dp.clean_qfq_cache({s["code"] for s in watch + rec})
     except Exception:
         pass
-    ctx.result({"ok": True, "senti": ms, "score": msc,
-                "watch": [s["code"] for s in watch], "rec": [s["code"] for s in rec],
-                "pushed": push})
+    result = {"ok": True, "senti": ms, "score": msc,
+              "watch": [s["code"] for s in watch], "rec": [s["code"] for s in rec],
+              "pushed": bool(pushed), "push_message": push_message}
+    if push and not pushed:
+        result["ok"] = False
+        result["message"] = f"推送失败: {push_message}"
+    ctx.result(result)
 
 
 def job_push_last(ctx, args):
@@ -230,29 +257,53 @@ def job_watch_loop(ctx, args):
     ctx.result({"ok": True, "stopped": True})
 
 
+class _Tee:
+    """把 job 输出同时写到原 stdout 和每日日志；无控制台时只写日志。"""
+
+    def __init__(self, real_out, log_file):
+        self.real_out = real_out
+        self.log_file = log_file
+
+    def write(self, s):
+        if self.real_out is not None:
+            self.real_out.write(s)
+        self.log_file.write(s)
+
+    def flush(self):
+        if self.real_out is not None:
+            self.real_out.flush()
+        self.log_file.flush()
+
+    def isatty(self):
+        return False
+
+
+def _ensure_console():
+    """窗口化 exe 没有控制台时，给日志输出一个可写的兜底流。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        os.makedirs(cfg.CACHE_DIR, exist_ok=True)
+        stream = open(os.path.join(cfg.CACHE_DIR, "job_console.log"), "a", encoding="utf-8")
+    except Exception:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def job_daily(ctx, args):
     """每日任务：抓数据 → 策略2 → 回填前向 → 持仓检查；失败推微信并写 data/cache/daily_run_YYYYMMDD.log"""
     from core import notifier
     os.makedirs(cfg.CACHE_DIR, exist_ok=True)
     log_path = os.path.join(cfg.CACHE_DIR, f"daily_run_{datetime.date.today():%Y%m%d}.log")
-    real_out = sys.stdout
-    with open(log_path, "a", encoding="utf-8") as lf:
-        class _Tee:
-            def write(self, s):
-                real_out.write(s)
-                lf.write(s)
-
-            def flush(self):
-                real_out.flush()
-                lf.flush()
-
-            def isatty(self):
-                return False
-
-        sys.stdout = _Tee()
-        sys.stderr = sys.stdout
-        failed = []
-        try:
+    real_out, real_err = sys.stdout, sys.stderr
+    try:
+        with open(log_path, "a", encoding="utf-8") as lf:
+            sys.stdout = _Tee(real_out, lf)
+            sys.stderr = sys.stdout
+            failed = []
             ctx.log(f"===== 每日任务 {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====")
             steps = [
                 ("fetch_data", lambda: job_fetch_data(ctx, {})),
@@ -264,34 +315,47 @@ def job_daily(ctx, args):
                 ctx.phase(name, step=i, total=len(steps))
                 ctx.progress(i - 1, len(steps), name)
                 ctx.log(f"\n===== [{i}/{len(steps)}] {name} =====")
+                before_results = len(ctx.results)
                 try:
                     fn()
                 except Exception as e:
                     failed.append(f"{name}: {e}")
                     ctx.log(f"[失败] {name}: {e}")
                     traceback.print_exc()
+                else:
+                    bad = next((r for r in ctx.results[before_results:]
+                                if isinstance(r, dict) and r.get("ok") is False), None)
+                    if bad is not None:
+                        reason = str(bad.get("message") or bad.get("error") or "子任务返回失败")
+                        failed.append(f"{name}: {reason}")
+                        ctx.log(f"[失败] {name}: {reason}")
             ctx.progress(len(steps), len(steps), "完成")
-        finally:
-            sys.stdout = real_out
-            sys.stderr = real_out
-        if failed:
-            msg = "\n".join(failed)
-            ctx.log(f"每日任务有失败步骤:\n{msg}\n日志: {log_path}")
-            try:
-                notifier.send_pushplus_html(
-                    f"<h3>量化面板 每日任务失败</h3><pre>{msg}</pre><p>日志: {log_path}</p>",
-                    title="量化面板 每日任务失败")
-            except Exception:
-                pass
-        else:
-            ctx.log(f"每日任务全部完成，日志: {log_path}")
-        ctx.result({"ok": not failed, "failed": failed, "log": log_path})
+            if failed:
+                msg = "\n".join(failed)
+                ctx.log(f"每日任务有失败步骤:\n{msg}\n日志: {log_path}")
+                try:
+                    notifier.send_pushplus_html(
+                        f"<h3>量化面板 每日任务失败</h3><pre>{msg}</pre><p>日志: {log_path}</p>",
+                        title="量化面板 每日任务失败")
+                except Exception:
+                    pass
+            else:
+                ctx.log(f"每日任务全部完成，日志: {log_path}")
+            result = {"ok": not failed, "failed": failed, "log": log_path}
+            if failed:
+                result["message"] = "每日任务有失败步骤: " + "；".join(failed)
+            ctx.result(result)
+    finally:
+        sys.stdout = real_out
+        sys.stderr = real_err
 
 
 def job_backup_create(ctx, args):
     from core import backup as bk
     p = bk.make_backup(args.get("note", ""), log=ctx.log)
-    ctx.result({"ok": True, "name": p.name, "path": str(p), "size": p.stat().st_size})
+    pruned = bk.prune_snapshots(log=ctx.log)
+    ctx.result({"ok": True, "name": p.name, "path": str(p), "size": p.stat().st_size,
+                "pruned": pruned})
 
 
 def job_backup_restore(ctx, args):
@@ -377,6 +441,7 @@ def run_job(name, args):
 
 def main(argv=None):
     """命令行入口：--job NAME [--args JSON]"""
+    _ensure_console()
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--job" not in argv:
         print("用法: --job <name> [--args json]", file=sys.stderr)
@@ -395,6 +460,11 @@ def main(argv=None):
         if fn is None:
             raise KeyError(f"未知 job: {name}（可用: {', '.join(JOBS)}）")
         fn(ctx, args)
+        if ctx.failed:
+            msg = ctx.failure or "任务返回失败"
+            print("@@EVENT " + json.dumps({"type": "error", "data": {"message": msg}},
+                                          ensure_ascii=False), flush=True)
+            return 1
         return 0
     except Exception as e:
         traceback.print_exc()

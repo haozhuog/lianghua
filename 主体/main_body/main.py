@@ -240,6 +240,8 @@ def update_data():
         print(f"  {', '.join(failed[:10])}{' ...' if len(failed) > 10 else ''}")
     print("=============================")
     print(f"\n本地库现在共 {len(get_local_codes())} 只")
+    return {"ok": not failed, "failed": failed, "success": success,
+            "raw_saved": raw_saved, "stale": len(too_old)}
 
 
 if __name__ == "__main__":

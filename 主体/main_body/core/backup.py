@@ -3,7 +3,7 @@
 
 快照 = 整个应用根目录（cfg.BASE_DIR）打包为 tar.gz，放在 <app_home>/归档/backup/，
 先写 .part 再改名，避免半成品被当成有效快照。
-打包时跳过 venv/归档/缓存/运行时等目录；冻结版还会跳过 _internal/。
+打包时跳过 venv/归档/运行时/构建产物等目录；冻结版还会跳过 _internal/。
 """
 import datetime
 import json
@@ -236,6 +236,22 @@ def delete_snapshots(paths):
             pass
         idx.pop(p.name, None)
     _save_index(idx)
+    return n
+
+
+def prune_snapshots(keep=KEEP_LATEST, log=print):
+    """只保留最新 keep 份快照，返回清理数量。"""
+    keep = max(1, int(keep or KEEP_LATEST))
+    snaps = sorted(list_snapshots(), key=lambda s: s["dt"], reverse=True)
+    if len(snaps) <= keep:
+        return 0
+    try:
+        n = delete_snapshots([s["path"] for s in snaps[keep:]])
+    except Exception as e:
+        log(f"清理旧快照失败: {e}\n")
+        return 0
+    if n:
+        log(f"已清理 {n} 份旧快照（保留最近 {keep} 份）\n")
     return n
 
 
