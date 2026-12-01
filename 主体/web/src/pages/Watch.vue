@@ -8,6 +8,7 @@ import IntradayChart from '../components/IntradayChart.vue'
 const store = useApp()
 const codes = ref('')
 const interval = ref(60)
+const pushAlert = ref(false)
 const items = ref([])
 const loading = ref(false)
 const lastTime = ref(null)
@@ -60,19 +61,21 @@ async function startLoop() {
   if (!codeList.value.length) return ElMessage.warning('请先填写代码')
   try {
     items.value = []
-    await store.start('watch_loop', { codes: codeList.value, levels: levels.value, interval: Number(interval.value) }, '持续盯盘')
+    await store.start('watch_loop', { codes: codeList.value, levels: levels.value, interval: Number(interval.value), push: pushAlert.value }, '持续盯盘')
   } catch (e) {
     ElMessage.error(err(e))
   }
 }
 
-watch(() => store.watchTick, () => {
+function syncFromStore() {
   const list = Object.values(store.watchData || {})
   if (list.length) {
     mergeItems(list.map((x) => ({ ...x.analysis, bars: x.bars })))
     lastTime.value = Date.now() / 1000
   }
-})
+}
+
+watch(() => store.watchTick, syncFromStore)
 
 function verdictType(v) {
   const s = String(v || '')
@@ -81,7 +84,10 @@ function verdictType(v) {
   return 'info'
 }
 
-onMounted(loadPlans)
+onMounted(async () => {
+  await loadPlans()
+  syncFromStore()
+})
 </script>
 
 <template>
@@ -93,6 +99,7 @@ onMounted(loadPlans)
         <span class="dim">间隔</span>
         <el-input-number v-model="interval" :min="10" :step="10" size="small" controls-position="right" style="width: 100px" />
         <span class="dim">秒</span>
+        <el-checkbox v-model="pushAlert" size="small">微信告警</el-checkbox>
         <el-button type="primary" size="small" :loading="loading" :disabled="store.running" @click="refreshOnce">刷新一次</el-button>
         <el-button type="danger" size="small" :disabled="store.running" @click="startLoop">持续盯盘</el-button>
         <el-button v-if="looping" size="small" @click="store.cancel()">停止</el-button>
@@ -114,7 +121,7 @@ onMounted(loadPlans)
             <span>现价 <b>{{ fmtNum(a.price) }}</b></span>
             <span :class="a.chg_pct >= 0 ? 'up' : 'down'">{{ fmtPct(a.chg_pct) }}</span>
             <span class="dim">评分 {{ a.score ?? '-' }}</span>
-            <span class="dim">{{ a.state || '' }}</span>
+            <span class="dim">{{ [a.orb_state, a.mom_tag].filter(Boolean).join(' · ') }}</span>
             <span class="dim">{{ a.time || '' }}</span>
           </div>
           <div class="row nums mono dim">

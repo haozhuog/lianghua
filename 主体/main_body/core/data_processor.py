@@ -10,6 +10,7 @@ import os
 import re
 import json
 import time
+import threading
 import random
 import datetime
 import requests
@@ -483,6 +484,32 @@ def load_local_data(symbol):
     return None
 
 
+def load_codes_clean(codes):
+    """按给定代码列表按需加载并清洗本地 ETF CSV（不读洗全库），返回 {代码: DataFrame}。"""
+    targets = {str(c).strip() for c in (codes or []) if str(c).strip()}
+    result = {}
+    if not targets or not os.path.exists(cfg.ETF_DATA_DIR):
+        return result
+    for f in sorted(os.listdir(cfg.ETF_DATA_DIR)):
+        if not f.endswith(".csv"):
+            continue
+        code = f[:-4].split("_")[0]
+        if code not in targets:
+            continue
+        path = os.path.join(cfg.ETF_DATA_DIR, f)
+        try:
+            df = pd.read_csv(path)
+            df = clean_data(df)
+            if df is None or df.empty:
+                continue
+            prev = result.get(code)
+            if prev is None or (df["日期"].iloc[-1], len(df)) > (prev["日期"].iloc[-1], len(prev)):
+                result[code] = df
+        except Exception:
+            pass
+    return result
+
+
 def load_all_clean():
     """加载所有本地数据并清洗，返回 {代码: DataFrame}（同代码多份取末行最新者）"""
     result = {}
@@ -733,3 +760,135 @@ def clean_qfq_cache(keep_codes):
                 os.remove(os.path.join(cache_dir, f))
             except Exception:
                 pass
+
+
+# ==================== A 股交易日历与目标日期 ====================
+
+def _parse_trade_date(val):
+    if val is None or val is pd.NaT:
+        return None
+    if isinstance(val, datetime.datetime):
+        return val.date()
+    if isinstance(val, datetime.date):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    digits = re.sub(r"\D", "", s[:10])
+    if len(digits) == 8:
+        try:
+            return datetime.date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+        except ValueError:
+            return None
+    return None
+
+
+def _load_akshare_calendar():
+    dates = set()
+    try:
+        cal_path = os.path.join(os.path.dirname(ak.__file__), "file_fold", "calendar.json")
+        if os.path.isfile(cal_path):
+            with open(cal_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, list):
+                for item in raw:
+                    d = _parse_trade_date(item)
+                    if d is not None:
+                        dates.add(d)
+    except Exception:
+        pass
+    return dates
+
+
+def _trade_calendar_cache_file():
+    return os.path.join(cfg.CACHE_DIR, "trade_calendar.json")
+
+
+def _load_cached_calendar():
+    dates = set()
+    try:
+        p = _trade_calendar_cache_file()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            items = raw.get("dates") if isinstance(raw, dict) else raw
+            if isinstance(items, list):
+                for item in items:
+                    d = _parse_trade_date(item)
+                    if d is not None:
+                        dates.add(d)
+    except Exception:
+        pass
+    return dates
+
+
+def _save_cached_calendar(dates):
+    if not dates:
+        return
+    p = _trade_calendar_cache_file()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+    payload = {"dates": [d.strftime("%Y%m%d") for d in sorted(dates)]}
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def get_trade_calendar(end_date=None, refresh_online=True):
+    """返回升序 A 股交易日列表（优先 akshare 本地日历 + 本地缓存；超期时按需联网补充）。"""
+    dates = _load_akshare_calendar() | _load_cached_calendar()
+    need_online = refresh_online and (
+        not dates or (end_date is not None and end_date > max(dates))
+    )
+    if need_online:
+        try:
+            df = ak.tool_trade_date_hist_sina()
+            if df is not None and not df.empty and "trade_date" in df.columns:
+                online = set()
+                for val in df["trade_date"]:
+                    d = _parse_trade_date(val)
+                    if d is not None:
+                        online.add(d)
+                if online:
+                    dates |= online
+                    _save_cached_calendar(dates)
+        except Exception:
+            pass
+    return sorted(dates)
+
+
+def _weekday_target_date(now):
+    today = now.date()
+    yesterday = today - datetime.timedelta(days=1)
+    if yesterday.weekday() == 5:
+        target = yesterday - datetime.timedelta(days=1)
+    elif yesterday.weekday() == 6:
+        target = yesterday - datetime.timedelta(days=2)
+    else:
+        target = yesterday
+    if now.weekday() < 5 and now.time() >= datetime.time(15, 30):
+        target = today
+    return target
+
+
+def get_target_date(now=None, refresh_online=True):
+    """按 A 股交易日历与 15:30 收盘边界计算行情目标日期；日历不可覆盖时降级到工作日推断。"""
+    now = now or datetime.datetime.now()
+    today = now.date()
+    fallback = _weekday_target_date(now)
+    cal = get_trade_calendar(end_date=today, refresh_online=refresh_online)
+    if cal and fallback <= cal[-1]:
+        cal_set = set(cal)
+        if today in cal_set and now.time() >= datetime.time(15, 30):
+            return today
+        prior = [d for d in cal if d < today]
+        if prior:
+            return prior[-1]
+    return fallback

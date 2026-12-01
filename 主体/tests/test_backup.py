@@ -66,8 +66,8 @@ def test_backup_api_crud(client, home, monkeypatch):
     r = client.post(f"/api/backup/{name}/restore", json={"confirm": True, "code_only": True})
     assert r.status_code == 200, r.text
     wait_terminal(client.app.state.tasks.get(r.json()["id"]))
-    assert client.delete(f"/api/backup/{name}").status_code == 200
-    assert client.delete(f"/api/backup/{name}").status_code == 404
+    assert client.delete(f"/api/backup/{name}", headers={"Content-Type": "application/json"}).status_code == 200
+    assert client.delete(f"/api/backup/{name}", headers={"Content-Type": "application/json"}).status_code == 404
 
 
 def test_prune_snapshots_keeps_latest(home):

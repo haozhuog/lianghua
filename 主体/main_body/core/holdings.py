@@ -355,14 +355,19 @@ def check_one(code, h, data_dict):
 
 
 def check_all(data_dict=None):
+    hs = load_holdings()
+    active_codes = [c for c, h in hs.items() if h.get("status") == "holding"]
+    if not active_codes:
+        return []
     if data_dict is None:
         from core import data_processor as dp
-        data_dict = dp.load_all_clean()
-    hs = load_holdings()
+        if hasattr(dp, "load_codes_clean"):
+            data_dict = dp.load_codes_clean(active_codes)
+        else:
+            data_dict = dp.load_all_clean()
     out = []
-    for code, h in hs.items():
-        if h.get("status") != "holding":
-            continue
+    for code in active_codes:
+        h = hs[code]
         try:
             out.append(check_one(code, h, data_dict))
         except Exception as e:

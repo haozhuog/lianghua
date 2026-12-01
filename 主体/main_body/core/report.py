@@ -17,22 +17,30 @@ from core import buy_point as bp
 TICK = Decimal("0.001")      # 沪深 ETF 最小报价单位
 MIN_HIST_SAMPLES = 30        # 样本低于此数标注参考性弱
 _NAME_CACHE = None
+_NAME_CACHE_KEY = None
 
 
 def get_etf_name(code):
-    """按 代码_名称.csv 精确拆分并缓存（每个任务进程一份）"""
-    global _NAME_CACHE
-    if _NAME_CACHE is None:
+    """按 代码_名称.csv 精确拆分并缓存（目录或 mtime 变化时自动失效）。"""
+    global _NAME_CACHE, _NAME_CACHE_KEY
+    etf_dir = cfg.ETF_DATA_DIR
+    try:
+        dir_mtime = os.stat(etf_dir).st_mtime_ns
+    except OSError:
+        dir_mtime = None
+    key = (etf_dir, dir_mtime)
+    if _NAME_CACHE is None or _NAME_CACHE_KEY != key:
         m = {}
         try:
-            files = [f for f in os.listdir(cfg.ETF_DATA_DIR) if f.endswith(".csv")]
-            files.sort(key=lambda f: os.path.getmtime(os.path.join(cfg.ETF_DATA_DIR, f)))
+            files = [f for f in os.listdir(etf_dir) if f.endswith(".csv")]
+            files.sort(key=lambda f: os.path.getmtime(os.path.join(etf_dir, f)))
             for f in files:
                 c, _, nm = f[:-4].partition("_")
                 m[c] = nm or c
         except OSError:
             pass
         _NAME_CACHE = m
+        _NAME_CACHE_KEY = key
     return _NAME_CACHE.get(code, code)
 
 
@@ -97,8 +105,8 @@ def _session_note(now=None):
     return ""
 
 
-def enrich(r, data_dict, is_watch=False):
-    """补充买点评分、K线、历史匹配（展示价用前复权）"""
+def enrich(r, data_dict, is_watch=False, include_kline=None):
+    """补充买点评分、K线（按需生成）、历史匹配（展示价用前复权）"""
     code = r["code"]
     name = get_etf_name(code)
     levels = r.get("levels") or {}
@@ -145,7 +153,8 @@ def enrich(r, data_dict, is_watch=False):
         ratio = 1.0
 
     kline = ""
-    if qfq_df is not None:
+    need_kline = (is_watch and PUSH_KLINE_MAX_WATCH > 0) if include_kline is None else bool(include_kline)
+    if need_kline and qfq_df is not None:
         try:
             kline = chart.make_kline_html(qfq_df, code, name, days=30, slim=True)
         except Exception:
@@ -452,8 +461,19 @@ def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
             "watch": [_clean(s) for s in watch_pool],
             "rec": [_clean(s) for s in rec_pool],
         }
-        with open(cache_file, "w", encoding="utf-8") as f:
-            _json.dump(payload, f, ensure_ascii=False, indent=2)
+        import threading as _threading
+        tmp_file = f"{cache_file}.{_os.getpid()}.{_threading.get_ident()}.tmp"
+        try:
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                _json.dump(payload, f, ensure_ascii=False, indent=2)
+            _os.replace(tmp_file, cache_file)
+        except Exception:
+            if _os.path.exists(tmp_file):
+                try:
+                    _os.remove(tmp_file)
+                except OSError:
+                    pass
+            raise
         print("  [cache] 已存: " + cache_file)
         return True
     except Exception as e:

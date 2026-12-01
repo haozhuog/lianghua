@@ -6,7 +6,6 @@ import { api, err } from '../api'
 const info = ref(null)
 const loading = ref(false)
 const form = reactive({ capital: null, daily_time: '', port: null, theme: 'dark', pushplus_token: '' })
-const showToken = ref(false)
 const selftest = ref(null)
 const netCheck = ref(false)
 const testing = ref(false)
@@ -109,9 +108,11 @@ onMounted(async () => {
             </el-radio-group>
           </el-form-item>
           <el-form-item label="PushPlus Token">
-            <el-input v-model="form.pushplus_token" :type="showToken ? 'text' : 'password'" show-password
+            <el-input v-model="form.pushplus_token" type="password" show-password
+                      :disabled="info.pushplus_from_env || info.pushplus_from_quant_secret"
                       :placeholder="info.pushplus_configured ? `已配置 ${info.pushplus_masked}（留空不改）` : '未配置，填写后保存'" />
-            <span v-if="info.pushplus_from_env" class="dim" style="margin-left: 8px">来自环境变量 PUSHPLUS_TOKEN</span>
+            <span v-if="info.pushplus_from_env" class="dim" style="margin-left: 8px">来自环境变量 PUSHPLUS_TOKEN（只读）</span>
+            <span v-else-if="info.pushplus_from_quant_secret" class="dim" style="margin-left: 8px">来自环境变量 QUANT_SECRET 指定文件（只读）</span>
             <el-button v-else-if="info.pushplus_configured" size="small" text type="danger" style="margin-left: 8px" @click="clearToken">清除</el-button>
           </el-form-item>
           <el-form-item>

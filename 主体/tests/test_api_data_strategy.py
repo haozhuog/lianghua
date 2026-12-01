@@ -80,7 +80,9 @@ def test_holdings_buy_sell_roundtrip(client, home):
     assert any(k.startswith("512670@") for k in d["closed"])
 
 
-def test_settings_api_roundtrip(client, home):
+def test_settings_api_roundtrip(client, home, monkeypatch):
+    monkeypatch.setattr(cfg, "CAPITAL", cfg.CAPITAL)
+    monkeypatch.setattr(cfg, "DAILY_TIME", cfg.DAILY_TIME)
     before = client.get("/api/settings").json()
     r = client.put("/api/settings", json={"capital": 4321, "theme": "light", "port": 9000,
                                            "daily_time": "16:05", "pushplus_token": "tok-1234567890"})

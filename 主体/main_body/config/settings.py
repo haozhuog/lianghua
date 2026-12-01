@@ -70,16 +70,6 @@ MAX_GAP_DAYS = 30
 MAX_GAP_RATIO = 0.05
 MAX_LAST_DAYS = 10
 
-# ====== 机制1：检测机制（跳过本地已最新）======
-# True  = 开启检测：本地已有且最新的ETF跳过，不重抓
-# False = 关闭检测：每次都全量重抓
-ENABLE_SKIP_CHECK = False
-
-# ====== 机制2：提醒机制（每N次强制全量重抓）======
-# 每运行 N 次，强制忽略本地缓存，全量重抓一次（确保复权数据最新）
-# 设为 0 表示永不强制重抓
-FORCE_REFRESH_EVERY = 60
-
 
 # ====== 微信推送（PushPlus）======
 # 访问 https://www.pushplus.plus/ 微信扫码登录，获取 token

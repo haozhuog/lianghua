@@ -33,21 +33,8 @@ def print_banner():
 """)
 
 
-def get_target_date():
-    today = datetime.date.today()
-    yesterday = today - datetime.timedelta(days=1)
-    if yesterday.weekday() == 5:
-        target = yesterday - datetime.timedelta(days=1)
-    elif yesterday.weekday() == 6:
-        target = yesterday - datetime.timedelta(days=2)
-    else:
-        target = yesterday
-    # 工作日 15:30 后收盘数据已出，目标日用今天（OVERRIDE_TODAY_1530）
-    import datetime as _dt
-    _n = _dt.datetime.now()
-    if _n.weekday() < 5 and _n.time() >= _dt.time(15, 30) and str(today)[:10] == _n.date().isoformat():
-        target = today
-    return target
+def get_target_date(now=None):
+    return dp.get_target_date(now=now)
 
 
 def get_local_codes():
@@ -112,9 +99,9 @@ def update_data():
     print()
 
     # ===== 5. 删除 =====
+    deleted = 0
     if to_delete and safe_to_prune:
         print(f"正在删除 {len(to_delete)} 只不在前{cfg.DYNAMIC_ETF_COUNT}的ETF...")
-        deleted = 0
         for code in to_delete:
             paths = dp.find_etf_files(code) or (
                 [os.path.join(cfg.ETF_DATA_DIR, local_codes[code])] if local_codes.get(code) else []
@@ -220,7 +207,10 @@ def update_data():
     # ===== 8. 总结 =====
     print("\n========== 同步总结 ==========")
     print(f"保留已最新:      {skip_count} 只")
-    print(f"删除(不在前{cfg.DYNAMIC_ETF_COUNT}): {len(to_delete)} 只")
+    if safe_to_prune:
+        print(f"删除(不在前{cfg.DYNAMIC_ETF_COUNT}): {deleted} 只")
+    else:
+        print(f"删除(不在前{cfg.DYNAMIC_ETF_COUNT}): 0 只（回退模式跳过 {len(to_delete)} 只）")
     print(f"新增:            {len(to_fetch_new)} 只")
     print(f"更新:            {len(to_update)} 只")
     print(f"抓取成功:        {success} 只")
@@ -241,7 +231,7 @@ def update_data():
     print("=============================")
     print(f"\n本地库现在共 {len(get_local_codes())} 只")
     return {"ok": not failed, "failed": failed, "success": success,
-            "raw_saved": raw_saved, "stale": len(too_old)}
+            "raw_saved": raw_saved, "stale": len(too_old), "deleted": deleted}
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -40,14 +41,43 @@ CACHE_ROOT = getattr(cfg, "CACHE_DIR", None) or os.path.join(
 MIN_DIR = os.path.join(CACHE_ROOT, "minute")
 STATE_FILE = os.path.join(CACHE_ROOT, "watch_state.json")
 LOG_FILE = os.path.join(CACHE_ROOT, "watch_alert.log")
+_DEFAULT_CACHE_ROOT = CACHE_ROOT
+_DEFAULT_MIN_DIR = MIN_DIR
+_DEFAULT_STATE_FILE = STATE_FILE
+_DEFAULT_LOG_FILE = LOG_FILE
+
+
+def _cache_root():
+    if CACHE_ROOT != _DEFAULT_CACHE_ROOT:
+        return CACHE_ROOT
+    return getattr(cfg, "CACHE_DIR", None) or os.path.join(
+        getattr(cfg, "DATA_DIR", "data"), "cache")
+
+
+def _min_dir():
+    if MIN_DIR != _DEFAULT_MIN_DIR:
+        return MIN_DIR
+    return os.path.join(_cache_root(), "minute")
+
+
+def _state_file():
+    if STATE_FILE != _DEFAULT_STATE_FILE:
+        return STATE_FILE
+    return os.path.join(_cache_root(), "watch_state.json")
+
+
+def _log_file():
+    if LOG_FILE != _DEFAULT_LOG_FILE:
+        return LOG_FILE
+    return os.path.join(_cache_root(), "watch_alert.log")
 
 
 def _sym(code):
-    return ("sh" if code.startswith(("5", "6")) else "sz") + code
+    return ("sh" if str(code).startswith(("5", "6", "9")) else "sz") + str(code)
 
 
 def cache_path(code):
-    return os.path.join(MIN_DIR, "%s_5m.csv" % code)
+    return os.path.join(_min_dir(), "%s_5m.csv" % code)
 
 
 def in_session(now=None):
@@ -59,13 +89,14 @@ def in_session(now=None):
     return (dt.time(9, 25) <= t <= dt.time(11, 35)) or (dt.time(12, 55) <= t <= dt.time(15, 5))
 
 
-def fetch_min(code, datalen=DATALEN, tries=3):
-    """一次请求拿 5 分钟 K 线；失败重试 3 次仍失败就抛"""
+def fetch_min(code, datalen=DATALEN, tries=3, timeout=20):
+    """一次请求拿 5 分钟 K 线；失败重试 tries 次仍失败就抛"""
     params = {"symbol": _sym(code), "scale": SCALE, "ma": "no", "datalen": datalen}
     err = None
     for k in range(tries):
         try:
-            r = requests.get(URL, params=params, headers=HEADERS, timeout=20)
+            r = requests.get(URL, params=params, headers=HEADERS, timeout=timeout)
+            r.raise_for_status()
             text = (r.text or "").strip()
             if not text or text == "null":
                 raise ValueError("新浪返回空")
@@ -86,7 +117,7 @@ def fetch_min(code, datalen=DATALEN, tries=3):
         except Exception as e:
             err = e
             if k < tries - 1:
-                time.sleep(3 * (k + 1))
+                time.sleep(min(3 * (k + 1), 6))
     raise RuntimeError("抓 %s 分钟线失败: %s" % (code, err))
 
 
@@ -102,10 +133,14 @@ def keep_window(df, days=KEEP_DAYS):
 
 
 def save_cache(code, df):
-    os.makedirs(MIN_DIR, exist_ok=True)
+    mdir = _min_dir()
+    os.makedirs(mdir, exist_ok=True)
     out = df.copy()
     out["抓取时间"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    out.to_csv(cache_path(code), index=False, encoding="utf-8")
+    dst = cache_path(code)
+    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
+    out.to_csv(tmp, index=False, encoding="utf-8")
+    os.replace(tmp, dst)
 
 
 def load_cache(code):
@@ -117,9 +152,9 @@ def load_cache(code):
     return df
 
 
-def refresh(code, days=KEEP_DAYS):
+def refresh(code, days=KEEP_DAYS, tries=3, timeout=20):
     """整窗覆盖：拉全量 → 剪到最近 days 天 → 落盘"""
-    df = keep_window(fetch_min(code), days)
+    df = keep_window(fetch_min(code, tries=tries, timeout=timeout), days)
     save_cache(code, df)
     return df
 
@@ -340,17 +375,21 @@ def format_lines(a):
 
 def load_state():
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(_state_file(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except Exception:
         return {}
 
 
 def save_state(state):
     try:
-        os.makedirs(CACHE_ROOT, exist_ok=True)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        p = _state_file()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
     except Exception:
         pass
 
@@ -428,8 +467,9 @@ def push_alerts(a, fired):
 
 def append_log(text):
     try:
-        os.makedirs(CACHE_ROOT, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
+        p = _log_file()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
     except Exception:
         pass
@@ -467,9 +507,8 @@ def loop(codes, levels=None, interval=POLL, out=print, should_stop=None,
                 if not live:
                     out("  （非交易时段：显示最近窗口，不推送）")
                     continue
+                snapshot = dict(state)
                 fired = check_alerts(a, state)
-                if push:
-                    save_state(state)
                 if fired:
                     for f in fired:
                         out("  >> " + f)
@@ -477,9 +516,21 @@ def loop(codes, levels=None, interval=POLL, out=print, should_stop=None,
                     if push:
                         ok, msg = push_alerts(a, fired)
                         out("  [推送] %s %s" % ("成功" if ok else "失败", msg))
+                        if ok:
+                            save_state(state)
+                        else:
+                            # 推送失败时回滚本次标记，确保下一轮可重推不漏报
+                            state.clear()
+                            state.update(snapshot)
             except Exception as e:
                 out("  [信息跟踪] %s 出错: %s" % (code, e))
             if should_stop is not None and should_stop():
                 out("[信息跟踪] 已停止")
                 return
-        time.sleep(interval if live else max(interval, 180))
+        wait_s = interval if live else max(interval, 180)
+        end_t = time.monotonic() + wait_s
+        while time.monotonic() < end_t:
+            if should_stop is not None and should_stop():
+                out("[信息跟踪] 已停止")
+                return
+            time.sleep(min(1.0, max(0.05, end_t - time.monotonic())))

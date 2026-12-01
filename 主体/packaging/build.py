@@ -30,10 +30,13 @@ BUILD = os.path.join(ROOT, "build")
 SPEC = os.path.join(HERE, "quant.spec")
 WEB_DIST = os.path.join(ROOT, "web", "dist")
 
-# 复制 data/ 时跳过的内容：可再生的缓存、日志、端口文件
-SKIP_DIRS = {"qfq", "minute", "__pycache__"}
-SKIP_FILES = {"server.port", ".write_test", "crash.log"}
-SKIP_GLOBS = ("*.log", "*.tmp", "*.part")
+# 复制 data/ 时跳过的内容：可再生的缓存、日志、端口文件、个人持仓与前向台账
+SKIP_DIRS = {"qfq", "minute", "holdings", "ledger", "__pycache__"}
+SKIP_FILES = {
+    "server.port", ".job.lock", ".write_test", "crash.log", "job_console.log",
+    "forward_records.json", "last_push.json", "watch_state.json", "ui_state.json",
+}
+SKIP_GLOBS = ("*.log", "*.tmp", "*.part", "history_*.json", "etf_list_*.json")
 
 REQUIRED_IMPORTS = ["PyInstaller", "fastapi", "uvicorn", "webview", "akshare", "pandas"]
 
@@ -104,7 +107,7 @@ def copy_data(app_dir):
     dst_data = os.path.join(app_dir, "data")
     n = 0
     for base, dirs, files in os.walk(src_data):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__",)]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for f in files:
             full = os.path.join(base, f)
             rel = os.path.relpath(full, src_data)

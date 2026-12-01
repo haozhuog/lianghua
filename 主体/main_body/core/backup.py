@@ -11,10 +11,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from config import settings as cfg
 
@@ -22,8 +23,65 @@ SKIP_DIRS = {"venv", "归档", ".backup", "backup", "安装包", "备份",
              "__pycache__", ".git", ".mypy_cache", ".idea",
              # 桌面版 / 前端构建产物
              "_internal", "runtime", "node_modules", "dist", "build", ".pytest_cache"}
-NAME_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(.*))?\.tar\.gz$")
+SKIP_FILES = {"server.port", ".job.lock", ".write_test", "crash.log", "job_console.log"}
+DEFAULT_PROTECT = frozenset({
+    "config/secret.json",
+    "config/app_config.json",
+    "data/cache/server.port",
+    "main_body/config/secret.json",
+    "量化面板.exe",
+})
+NAME_RE = re.compile(r"^(\d{8})_(\d{6})(?:_([^/\\\x00]+))?\.tar\.gz$")
 KEEP_LATEST = 5
+
+
+def _norm_rel(p):
+    """把相对路径规范为 POSIX 风格（跨平台与 DEFAULT_PROTECT / protect 对齐）。"""
+    s = str(p).replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return PurePosixPath(s).as_posix() if s else ""
+
+
+def _frozen_exe_rel():
+    """冻结运行时主程序相对 app_root 的 POSIX 路径；非冻结态返回 None。"""
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        return Path(sys.executable).resolve().relative_to(app_root().resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def _should_skip_backup_file(rel_posix, filename, frozen_exe=None):
+    if filename in SKIP_FILES or filename.endswith((".pyc", ".tmp", ".part")) or ".bak_" in filename:
+        return True
+    if frozen_exe and rel_posix == frozen_exe:
+        return True
+    if getattr(sys, "frozen", False) and rel_posix == "量化面板.exe":
+        return True
+    return False
+
+
+def _safe_extract_tar_legacy(tar, tmpd):
+    """Python < 3.12 无 filter='data' 时的严格安全解压：拦截链接逃逸与绝对/越界路径。"""
+    tmp_root = Path(tmpd).resolve()
+    safe_members = []
+    for m in tar.getmembers():
+        if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise RuntimeError(f"快照含不安全成员类型: {m.name}")
+        raw = m.name.replace("\\", "/")
+        parts = PurePosixPath(raw).parts
+        if not raw or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":") or ".." in parts:
+            raise RuntimeError(f"快照含不安全路径: {m.name}")
+        dest = (tmp_root / raw).resolve()
+        if dest != tmp_root and tmp_root not in dest.parents:
+            raise RuntimeError(f"快照路径越界: {m.name}")
+        if not (m.isfile() or m.isdir()):
+            raise RuntimeError(f"快照含未知成员类型: {m.name}")
+        m.mode = m.mode & 0o777
+        safe_members.append(m)
+    tar.extractall(tmpd, members=safe_members)
 
 
 def app_root():
@@ -114,22 +172,29 @@ def make_backup(note="", log=print):
             break
         time.sleep(1)
     tmp = out.with_name(out.name + ".part")
+    frozen_exe = _frozen_exe_rel()
     total = 0
-    for _r, _d, _f in os.walk(root):
+    for r, _d, _f in os.walk(root):
         _d[:] = [x for x in _d if x not in SKIP_DIRS]
-        total += sum(1 for x in _f if not x.endswith(".pyc") and ".bak_" not in x)
+        r_path = Path(r)
+        for fn in _f:
+            rel_posix = r_path.relative_to(root).joinpath(fn).as_posix()
+            if not _should_skip_backup_file(rel_posix, fn, frozen_exe):
+                total += 1
     n = 0
     log(f"开始打包 共 {total} 个文件 -> {tmp.name}\n")
     try:
         with tarfile.open(tmp, "w:gz") as tar:
             for r, dirs, files in os.walk(root):
                 dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                r_path = Path(r)
                 for fn in sorted(files):
-                    if fn.endswith(".pyc") or ".bak_" in fn:
+                    p = r_path / fn
+                    rel_posix = p.relative_to(root).as_posix()
+                    if _should_skip_backup_file(rel_posix, fn, frozen_exe):
                         continue
-                    p = Path(r) / fn
                     try:
-                        tar.add(p, arcname=str(p.relative_to(root)))
+                        tar.add(p, arcname=rel_posix)
                     except (FileNotFoundError, PermissionError) as e:
                         log(f"\n  跳过 {p.name}: {e}")
                         continue
@@ -183,30 +248,36 @@ def view_snapshot(path, log=print):
 
 def restore_snapshot(path, code_only, log=print, protect=None):
     """先自动备份当前状态，再解压到临时目录逐个覆盖；code_only 时跳过 data/。
-    protect：额外的相对路径集合，这些文件回档时不覆盖。"""
+    默认保护 DEFAULT_PROTECT（凭据/配置/端口锁/冻结主程序）与自身脚本；protect 可传额外受保护相对路径。"""
     log("回档前先备份当前状态...\n")
     make_backup("回档前自动", log)
     root = app_root()
-    protect = {str(p) for p in (protect or ()) if p}
+    protect_set = set(DEFAULT_PROTECT)
+    for p in (protect or ()):
+        np = _norm_rel(p)
+        if np:
+            protect_set.add(np)
     me = self_rel()
     if me is not None:
-        protect.add(str(me))
-    n = skipped = 0
+        protect_set.add(me.as_posix())
+    frozen_exe = _frozen_exe_rel()
+    if frozen_exe is not None:
+        protect_set.add(frozen_exe)
+    n = skipped = protected_skipped = 0
     with tempfile.TemporaryDirectory() as tmpd:
         with tarfile.open(path, "r:gz") as tar:
             try:
                 tar.extractall(tmpd, filter="data")
             except TypeError:  # Python < 3.12 无 filter 参数
-                for m in tar.getmembers():
-                    if m.name.startswith("/") or ".." in Path(m.name).parts:
-                        raise RuntimeError(f"快照含不安全路径: {m.name}")
-                tar.extractall(tmpd)
+                _safe_extract_tar_legacy(tar, tmpd)
         tmpd = Path(tmpd)
         for f in sorted(tmpd.rglob("*")):
             if not f.is_file():
                 continue
             rel = f.relative_to(tmpd)
-            if str(rel) in protect:
+            rel_posix = rel.as_posix()
+            if rel_posix in protect_set:
+                protected_skipped += 1
                 continue
             if code_only and rel.parts and rel.parts[0] == "data":
                 skipped += 1
@@ -215,7 +286,13 @@ def restore_snapshot(path, code_only, log=print, protect=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, dest)
             n += 1
-    log(f"已还原 {n} 个文件" + (f"，跳过 data/ 下 {skipped} 个" if skipped else "") + "\n")
+    extra = []
+    if skipped:
+        extra.append(f"跳过 data/ 下 {skipped} 个")
+    if protected_skipped:
+        extra.append(f"跳过受保护文件 {protected_skipped} 个")
+    suffix = "，" + "，".join(extra) if extra else ""
+    log(f"已还原 {n} 个文件{suffix}\n")
     log("回档前的状态已存为「回档前自动」快照，回错了可以再回档一次撤销。\n")
     return n
 

@@ -4,11 +4,14 @@
 import datetime
 import glob
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
 import time
+
+import pandas as pd
 
 from config import settings as cfg, app_paths
 from . import paths
@@ -160,6 +163,10 @@ def kline(code, days=120, plan=True):
     if q is None or q.empty:
         return None
     q = q.copy()
+    q["_dt"] = pd.to_datetime(q["日期"], errors="coerce")
+    q = q.dropna(subset=["_dt"]).sort_values("_dt").drop(columns=["_dt"]).reset_index(drop=True)
+    if q.empty:
+        return None
     days = max(10, min(int(days or 120), 1000))
     q["MA5"] = q["收盘"].rolling(5).mean()
     q["MA10"] = q["收盘"].rolling(10).mean()
@@ -176,7 +183,11 @@ def kline(code, days=120, plan=True):
         for k, col in cols:
             if col in r.index:
                 v = r[col]
-                out[k].append(None if v != v else round(float(v), 4))
+                try:
+                    fv = float(v)
+                    out[k].append(round(fv, 4) if math.isfinite(fv) else None)
+                except (TypeError, ValueError):
+                    out[k].append(None)
             else:
                 out[k].append(None)
     if plan:
@@ -251,15 +262,17 @@ def _mask(token):
 
 
 def get_settings():
-    token = (os.environ.get("PUSHPLUS_TOKEN") or "").strip() or \
-        (app_paths.read_secret().get("PUSHPLUS_TOKEN") or "").strip()
+    env_tok = (os.environ.get("PUSHPLUS_TOKEN") or "").strip()
+    quant_secret = (os.environ.get("QUANT_SECRET") or "").strip()
+    token = env_tok or (app_paths.read_secret().get("PUSHPLUS_TOKEN") or "").strip()
     v = paths.version_info()
     return {
         "capital": int(cfg.CAPITAL), "daily_time": cfg.DAILY_TIME,
         "port": int(app_paths.load_app_config().get("port") or cfg.DEFAULT_PORT),
         "theme": app_paths.load_app_config().get("theme") or "dark",
         "pushplus_configured": bool(token), "pushplus_masked": _mask(token),
-        "pushplus_from_env": bool(os.environ.get("PUSHPLUS_TOKEN")),
+        "pushplus_from_env": bool(env_tok),
+        "pushplus_from_quant_secret": bool(quant_secret),
         "data_dir": cfg.DATA_DIR, "etf_dir": cfg.ETF_DATA_DIR,
         "home": app_paths.app_home(), "backup_dir": cfg.BACKUP_DIR,
         "config_file": app_paths.config_file(), "secret_file": app_paths.secret_file(),
@@ -272,33 +285,69 @@ def get_settings():
 
 def apply_settings(patch):
     patch = patch or {}
+    from . import scheduler
+
+    # 1) 先完整校验所有字段，避免半成功写入
+    new_capital = None
     if patch.get("capital") is not None:
         v = int(float(patch["capital"]))
         if v < 100 or v > 100_000_000:
             raise ValueError("资金范围 100 ~ 1亿")
-        cfg.set_capital(v)
+        new_capital = v
+
+    new_daily_time = None
     if patch.get("daily_time"):
-        from . import scheduler
-        cfg.set_daily_time(scheduler.normalize_time(str(patch["daily_time"])))
-    if patch.get("theme") in ("dark", "light"):
-        app_paths.save_app_config({"theme": patch["theme"]})
+        new_daily_time = scheduler.normalize_time(str(patch["daily_time"]))
+
+    new_theme = patch.get("theme") if patch.get("theme") in ("dark", "light") else None
+
+    new_port = None
     if patch.get("port"):
         p = int(patch["port"])
         if not (1024 <= p <= 65535):
             raise ValueError("端口范围 1024 ~ 65535")
-        app_paths.save_app_config({"port": p})
+        new_port = p
+
+    new_token = None
     if isinstance(patch.get("pushplus_token"), str):
-        target = os.path.join(app_paths.config_dir(), "secret.json")
+        if os.environ.get("PUSHPLUS_TOKEN"):
+            raise ValueError("token 由环境变量 PUSHPLUS_TOKEN 提供，请直接修改环境变量")
         if os.environ.get("QUANT_SECRET"):
             raise ValueError("token 由环境变量 QUANT_SECRET 指定的文件提供，请直接修改该文件")
-        tok = patch["pushplus_token"].strip()
+        new_token = patch["pushplus_token"].strip()
+
+    # 2) 全部通过后再按序落盘
+    if new_capital is not None:
+        cfg.set_capital(new_capital)
+    old_daily = cfg.DAILY_TIME
+    if new_daily_time is not None:
+        cfg.set_daily_time(new_daily_time)
+    cfg_patch = {}
+    if new_theme is not None:
+        cfg_patch["theme"] = new_theme
+    if new_port is not None:
+        cfg_patch["port"] = new_port
+    if cfg_patch:
+        app_paths.save_app_config(cfg_patch)
+    if new_token is not None:
+        target = os.path.join(app_paths.config_dir(), "secret.json")
         data = app_paths.read_secret() if os.path.isfile(target) else {}
-        if tok:
-            data["PUSHPLUS_TOKEN"] = tok
+        if new_token:
+            data["PUSHPLUS_TOKEN"] = new_token
         else:
             data.pop("PUSHPLUS_TOKEN", None)
         app_paths.write_secret(data)
-    return get_settings()
+
+    res = get_settings()
+    if new_daily_time is not None and new_daily_time != old_daily and scheduler.supported():
+        try:
+            q = scheduler.query()
+            if q.get("registered"):
+                ok_, msg = scheduler.register(new_daily_time)
+                res["scheduler_sync"] = {"ok": ok_, "message": msg}
+        except Exception as e:
+            res["scheduler_sync"] = {"ok": False, "message": str(e)}
+    return res
 
 
 def open_folder(target):
@@ -308,12 +357,15 @@ def open_folder(target):
     if not path:
         raise ValueError(f"未知目录: {target}")
     os.makedirs(path, exist_ok=True)
-    if sys.platform == "win32":
-        os.startfile(path)  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", path])
-    else:
-        subprocess.Popen(["xdg-open", path])
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise ValueError(f"无法打开目录: {e}")
     return path
 
 

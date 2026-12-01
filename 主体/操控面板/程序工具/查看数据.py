@@ -3,29 +3,16 @@
 import os
 import sys
 import pandas as pd
-from datetime import date, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "main_body"))
 
 from config import settings as cfg
+from core import data_processor as dp
 
 
-def get_target_date():
-    today = date.today()
-    yesterday = today - timedelta(days=1)
-    if yesterday.weekday() == 5:
-        target = yesterday - timedelta(days=1)
-    elif yesterday.weekday() == 6:
-        target = yesterday - timedelta(days=2)
-    else:
-        target = yesterday
-    # 工作日 15:30 后收盘数据已出，目标日用今天（OVERRIDE_TODAY_1530）
-    import datetime as _dt
-    _n = _dt.datetime.now()
-    if _n.weekday() < 5 and _n.time() >= _dt.time(15, 30) and str(today)[:10] == _n.date().isoformat():
-        target = today
-    return target
+def get_target_date(now=None):
+    return dp.get_target_date(now=now)
 
 
 if __name__ == "__main__":

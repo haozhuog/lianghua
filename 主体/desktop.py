@@ -60,7 +60,8 @@ def _free_port(preferred):
 def _probe(port, path="/api/health", timeout=1.0):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            d = json.loads(r.read().decode("utf-8"))
+        return d if isinstance(d, dict) and d.get("ok") is True else None
     except Exception:
         return None
 
@@ -105,39 +106,42 @@ def run_desktop(port=None, no_window=False):
     if use == 0:
         raise RuntimeError("找不到可用端口")
     app.state.port = use
-    write_port_file(use)
     config = uvicorn.Config(app, host="127.0.0.1", port=use, log_level="warning",
                             access_log=False)
     server = uvicorn.Server(config)
     t = threading.Thread(target=server.run, name="uvicorn", daemon=True)
     t.start()
     deadline = time.time() + 10
-    while not server.started and time.time() < deadline:
+    while not server.started and t.is_alive() and time.time() < deadline:
         time.sleep(0.05)
     if not server.started:
+        server.should_exit = True
+        t.join(timeout=2)
         raise RuntimeError(f"服务启动失败（端口 {use}）")
+    write_port_file(use)
     url = f"http://127.0.0.1:{use}/"
     print(f"量化面板 已启动: {url}  (home={home})")
 
-    if no_window:
-        try:
-            while t.is_alive():
-                time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.should_exit = True
-        return 0
+    try:
+        if no_window:
+            try:
+                while t.is_alive():
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                pass
+            return 0
 
-    opened = _open_window(url)
-    if not opened:
-        try:
-            while t.is_alive():
-                time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
-    server.should_exit = True
-    return 0
+        opened = _open_window(url)
+        if not opened:
+            try:
+                while t.is_alive():
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                pass
+        return 0
+    finally:
+        server.should_exit = True
+        t.join(timeout=3)
 
 
 def main(argv=None):

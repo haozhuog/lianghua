@@ -28,7 +28,6 @@ import re
 
 
 EXCLUDE_CODES = strategy2.EXCLUDE_CODES
-UI_STATE_FILE = os.path.join(cfg.CACHE_DIR, "ui_state.json")
 _ETF_NAME_CACHE = None
 _SPINNER_KEYS = (
     "<plus>", "<equal>", "<KP_Add>",
@@ -37,11 +36,16 @@ _SPINNER_KEYS = (
 _TREE_IGNORE = {"venv", "__pycache__", ".git", ".idea", ".mypy_cache"}
 
 
+def _ui_state_file():
+    return os.path.join(cfg.CACHE_DIR, "ui_state.json")
+
+
 def _load_ui_state():
     try:
         os.makedirs(cfg.CACHE_DIR, exist_ok=True)
-        if os.path.exists(UI_STATE_FILE):
-            with open(UI_STATE_FILE, "r", encoding="utf-8") as f:
+        path = _ui_state_file()
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception:
         pass
@@ -51,8 +55,11 @@ def _load_ui_state():
 def _save_ui_state(state):
     try:
         os.makedirs(cfg.CACHE_DIR, exist_ok=True)
-        with open(UI_STATE_FILE, "w", encoding="utf-8") as f:
+        path = _ui_state_file()
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
     except Exception:
         pass
 
@@ -294,48 +301,14 @@ def _run_forward():
 
 
 def _run_strategy(strategy_name, analyzer, push_title):
-    data_dict = dp.load_all_clean()
-    if not data_dict:
-        print("无可用数据")
-        return
-    print(f"成功加载 {len(data_dict)} 只")
-    results, ms, msc = analyzer.analyze_all(data_dict)
-    if not results:
-        print(f"市场情绪 {ms:.0f}/100   市场评分 {msc:.0f}/100")
-        print("无有效结果")
-        return
-    print(f"市场情绪 {ms:.0f}/100   市场评分 {msc:.0f}/100")
-    results = pool_manager.dedup_similar(results, report.get_etf_name)
-    wr, rr = pool_manager.split_pools(results, strategy_name, 5, 3, 6, EXCLUDE_CODES)
-    for r in wr + rr:
-        r["_name"] = r.get("_name") or report.get_etf_name(r["code"])
-    # split_pools 只读历史，观察池历史由调用方显式落盘
-    from core import signal_history as _sh
-    _sh.record_today(strategy_name, [r["code"] for r in wr] + [r["code"] for r in rr])
-    watch = [report.enrich(r, data_dict, True) for r in wr]
-    rec = [report.enrich(r, data_dict, False) for r in rr]
-    report.print_pools(strategy_name, watch, rec)
-    try:
-        report.save_push_cache(push_title, watch, rec, ms, msc, data_dict)
-        print("推送缓存已更新: %s" % os.path.join(cfg.CACHE_DIR, "last_push.json"))
-    except Exception:
-        print("[警告] 写推送缓存失败，推送信息仍为上一次快照")
-        traceback.print_exc()
-    # 前向验证记录（P0-2）：出票即落盘，供日后回填胜率；失败不影响主流程
-    try:
-        from core import forward_log as _fl
-        # 传原始结果（含 plan/levels），不能传 enrich 后的展示字典
-        _n, _msg = _fl.record(wr, rr, data_dict)
-        print("前向记录: " + _msg)
-    except Exception as _e:
-        print("[警告] 前向记录写入失败: %s" % _e)
-
-    report.push(push_title, watch, rec, ms, msc)
-    keep = {s["code"] for s in watch + rec}
-    try:
-        dp.clean_qfq_cache(keep)
-    except Exception:
-        pass
+    from core import runner
+    runner.run_strategy2(
+        strategy_name=strategy_name,
+        push_title=push_title,
+        push=True,
+        analyzer=analyzer,
+        log=print,
+    )
 
 
 C = {
@@ -391,7 +364,7 @@ def _db_last_date():
             continue
         last = ""
         for line in reversed(raw.splitlines()):
-            line = line.strip().lstrip("\\ufeff")
+            line = line.strip().lstrip("\ufeff")
             if not line or not line[:4].isdigit():
                 continue
             last = line.split(",")[0].strip()
@@ -627,6 +600,10 @@ class QuantPanel:
         self.task_proc = None
         self.current_menu = None
         self.menu_btns = {}
+        self._watch_buf = []
+        self._watch_flag = None
+        self._watch_code = None
+        self._watch_items = []
 
         self.ui_state = _load_ui_state()
         self._initial_menu = self.ui_state.get("current_menu", "数据")
@@ -832,6 +809,9 @@ class QuantPanel:
                 proc.terminate()
             except Exception:
                 pass
+        flag = getattr(self, "_watch_flag", None)
+        if isinstance(flag, dict):
+            flag["stop"] = True
         self.root.destroy()
 
     def _switch_menu(self, name):
@@ -1321,12 +1301,6 @@ class QuantPanel:
     def _watch_run(self, code, levels):
         try:
             from core import watcher
-            lv = levels.get(code) or {}
-            df = watcher.refresh(code)
-            a = watcher.analyze(code, df, lv.get("stop"), lv.get("target"), lv.get("name", ""))
-            for line in watcher.format_lines(a):
-                self._watch_push(line)
-            self._watch_chart(a, df)
             watcher.loop([code], levels, 60, out=self._watch_push,
                          on_data=self._watch_chart,
                          # 面板只做界面展示，不能真的推微信（loop 默认 push=True）
@@ -1340,10 +1314,14 @@ class QuantPanel:
             try:
                 self.log.insert(tk.END, text + "\n")
                 self.log.see(tk.END)
+                if not hasattr(self, "_watch_buf"):
+                    self._watch_buf = []
+                rows = getattr(self, "_watch_rows", [])
                 self._watch_buf.append(text)
-                del self._watch_buf[:-len(self._watch_rows)]
-                for _i, _lb in enumerate(self._watch_rows):
-                    _lb.config(text=self._watch_buf[_i] if _i < len(self._watch_buf) else "")
+                if rows:
+                    del self._watch_buf[:-len(rows)]
+                    for _i, _lb in enumerate(rows):
+                        _lb.config(text=self._watch_buf[_i] if _i < len(self._watch_buf) else "")
             except Exception:
                 pass
         try:
@@ -1759,9 +1737,9 @@ class QuantPanel:
                 self._write_log(f"  {f}  读取失败: {e}\n")
 
     def on_clear_cache(self):
-        # 这些是真实台账/历史，不是缓存，清缓存绝不能碰
+        # 这些是真实台账/历史与运行期端口锁，不是缓存，清缓存绝不能碰
         keep_files = {"ui_state.json", "forward_records.json",
-                      "watch_state.json", "watch_alert.log"}
+                      "watch_state.json", "watch_alert.log", "server.port", ".job.lock"}
         if not messagebox.askyesno(
             "确认",
             "清空缓存？\n\n"

@@ -44,8 +44,9 @@ def get_task_api(request: Request, task_id: str, logs: bool = False):
 @router.post("/{task_id}/cancel")
 def cancel_task(request: Request, task_id: str):
     task = get_task(request, task_id)
-    if task.state in TERMINAL:
-        return {"ok": False, "state": task.state}
+    cur_state = task.current_state()
+    if cur_state in TERMINAL:
+        return {"ok": False, "state": cur_state}
     ok = tm(request).cancel(task_id)
     if not ok:
         raise HTTPException(409, "无法取消")
@@ -55,7 +56,6 @@ def cancel_task(request: Request, task_id: str):
 @router.get("/{task_id}/events")
 async def task_events(request: Request, task_id: str):
     task = get_task(request, task_id)
-    q = task.subscribe()
     try:
         last = max(0, int(request.headers.get("last-event-id", "0")))
     except (TypeError, ValueError):
@@ -66,14 +66,16 @@ async def task_events(request: Request, task_id: str):
 
     async def gen():
         nonlocal last
+        q = task.subscribe()
         try:
-            # 1) 先回放缓冲（断线重连）
-            for ev in list(task.events):
+            # 1) 先加锁拷贝缓冲回放（断线重连），已提前 subscribe 保证零漏事件
+            evs, state = task.events_since(last)
+            for ev in evs:
                 if ev["seq"] <= last:
                     continue
                 last = ev["seq"]
                 yield fmt(ev)
-            if task.state in TERMINAL:
+            if state in TERMINAL:
                 yield "event: end\ndata: {}\n\n"
                 return
             # 2) 实时
@@ -83,7 +85,7 @@ async def task_events(request: Request, task_id: str):
                 try:
                     ev = await asyncio.to_thread(q.get, True, 15)
                 except queue.Empty:
-                    if task.state in TERMINAL:
+                    if task.current_state() in TERMINAL:
                         break
                     yield ": ping\n\n"
                     continue
@@ -95,7 +97,7 @@ async def task_events(request: Request, task_id: str):
                     continue
                 last = ev["seq"]
                 yield fmt(ev)
-            if task.state in TERMINAL:
+            if task.current_state() in TERMINAL:
                 yield "event: end\ndata: {}\n\n"
         finally:
             task.unsubscribe(q)

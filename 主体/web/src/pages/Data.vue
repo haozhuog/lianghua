@@ -129,8 +129,8 @@ onMounted(load)
         <el-button size="small" @click="load">刷新状态</el-button>
         <el-button size="small" @click="showCache">查看缓存</el-button>
         <el-button size="small" @click="showTree">查看结构</el-button>
-        <el-button size="small" type="warning" plain @click="clearCache">清空缓存</el-button>
-        <el-button size="small" type="danger" plain @click="clearData">清空数据</el-button>
+        <el-button size="small" type="warning" plain :disabled="store.running" @click="clearCache">清空缓存</el-button>
+        <el-button size="small" type="danger" plain :disabled="store.running" @click="clearData">清空数据</el-button>
         <span class="grow"></span>
         <span class="dim">点击行查看 K 线</span>
       </div>

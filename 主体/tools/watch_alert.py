@@ -48,14 +48,14 @@ def main():
         print("窗口 %d 根 / 今日 %d 根" % (a["bars_total"], a["bars_today"]))
         state = watcher.load_state()
         fired = watcher.check_alerts(a, state)
-        if push:
-            watcher.save_state(state)
         if fired:
             for f in fired:
                 print(">>", f)
             if push:
                 ok, msg = watcher.push_alerts(a, fired)
                 print("[推送]", "成功" if ok else "失败", msg)
+                if ok:
+                    watcher.save_state(state)
         else:
             print("（本次无触发）")
         return 0

@@ -62,10 +62,32 @@ async function runCheck() {
 }
 
 function levelType(lv) {
-  const s = String(lv || '')
+  if (lv === null || lv === undefined || lv === '') return 'info'
+  const n = Number(lv)
+  if (Number.isFinite(n)) {
+    if (n >= 3) return 'danger'
+    if (n >= 1) return 'warning'
+    return 'success'
+  }
+  const s = String(lv)
   if (s.includes('离场') || s.includes('止损') || s === 'C') return 'danger'
   if (s.includes('注意') || s.includes('警示') || s === 'B') return 'warning'
   return 'success'
+}
+
+function formatLedgerCell(val) {
+  if (val == null || val === '') return '-'
+  if (typeof val === 'object') {
+    if (Array.isArray(val)) return val.join(', ')
+    const keys = Object.keys(val)
+    if (!keys.length) return '-'
+    const parts = []
+    for (const k of ['stop', 'target', 'be_trigger', 'be_price']) {
+      if (val[k] != null) parts.push(`${k}:${val[k]}`)
+    }
+    return parts.length ? parts.join(' / ') : JSON.stringify(val)
+  }
+  return String(val)
 }
 
 function fillSell(code) {
@@ -126,7 +148,7 @@ onMounted(() => load())
         </el-table-column>
         <el-table-column label="离场判定" width="120">
           <template #default="{ row }">
-            <el-tag size="small" :type="levelType(row.level)" effect="dark">{{ row.verdict || '-' }}</el-tag>
+            <el-tag size="small" :type="row.error ? 'danger' : levelType(row.level)" effect="dark">{{ row.verdict || (row.error ? '数据异常' : '-') }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="信号" min-width="200" show-overflow-tooltip>
@@ -145,7 +167,7 @@ onMounted(() => load())
           <el-form-item label="代码"><el-input v-model="buyForm.code" placeholder="如 512670" /></el-form-item>
           <el-form-item label="名称"><el-input v-model="buyForm.name" placeholder="可空，自动按文件名" /></el-form-item>
           <el-form-item label="价格"><el-input-number v-model="buyForm.price" :min="0.001" :step="0.001" :precision="3" controls-position="right" style="width: 100%" /></el-form-item>
-          <el-form-item label="份额"><el-input-number v-model="buyForm.shares" :min="100" :step="100" controls-position="right" style="width: 100%" /></el-form-item>
+          <el-form-item label="份额"><el-input-number v-model="buyForm.shares" :min="100" :step="100" :precision="0" controls-position="right" style="width: 100%" /></el-form-item>
           <el-form-item label="日期"><el-date-picker v-model="buyForm.day" type="date" value-format="YYYY-MM-DD" style="width: 100%" /></el-form-item>
           <el-form-item label="备注"><el-input v-model="buyForm.note" /></el-form-item>
           <el-button type="primary" @click="doBuy">登记买入</el-button>
@@ -165,7 +187,9 @@ onMounted(() => load())
         <div class="section-title">原始台账 <span class="extra">holdings.json</span></div>
         <el-table :data="holdingRows" size="small" max-height="260" empty-text="空">
           <el-table-column prop="code" label="代码" width="80" class-name="mono" />
-          <el-table-column v-for="k in holdingKeys" :key="k" :prop="k" :label="k" min-width="90" show-overflow-tooltip />
+          <el-table-column v-for="k in holdingKeys" :key="k" :label="k" min-width="110" show-overflow-tooltip>
+            <template #default="{ row }">{{ formatLedgerCell(row[k]) }}</template>
+          </el-table-column>
         </el-table>
         <div class="section-title" style="margin-top: 12px">已平仓 <span class="extra">closed.json · {{ Object.keys(data.closed || {}).length }} 条</span></div>
         <pre class="mono dim" style="font-size: 11px; max-height: 120px; overflow: auto">{{ JSON.stringify(data.closed, null, 1) }}</pre>

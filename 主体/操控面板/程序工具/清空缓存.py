@@ -3,11 +3,15 @@
 import os
 import sys
 import shutil
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PROJ_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for _p in (os.path.join(_PROJ_ROOT, "main_body"), _PROJ_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from config import settings as cfg
 
-# 真实台账/历史不是缓存，清缓存绝不能碰
-KEEP_FILES = {"ui_state.json", "forward_records.json", "watch_state.json", "watch_alert.log"}
+# 真实台账/历史与端口/互斥锁不是缓存，清缓存绝不能碰
+KEEP_FILES = {"ui_state.json", "forward_records.json", "watch_state.json",
+              "watch_alert.log", "server.port", ".job.lock"}
 
 
 def _clear_cache(cache_dir):

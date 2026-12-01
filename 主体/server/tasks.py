@@ -52,12 +52,15 @@ class Task:
         self._cancel_requested = False
 
     # ---- 事件 ----
+    def _append_event_locked(self, type_, data):
+        self._seq += 1
+        ev = {"seq": self._seq, "ts": round(time.time(), 3), "type": type_, "data": data}
+        self.events.append(ev)
+        return ev, list(self._subs)
+
     def _emit(self, type_, data):
         with self._lock:
-            self._seq += 1
-            ev = {"seq": self._seq, "ts": round(time.time(), 3), "type": type_, "data": data}
-            self.events.append(ev)
-            subs = list(self._subs)
+            ev, subs = self._append_event_locked(type_, data)
         for q in subs:
             self._put(q, ev)
 
@@ -74,13 +77,16 @@ class Task:
                     pass
 
     def log(self, line):
-        self.logs.append(line)
-        self._emit("log", {"line": line})
+        with self._lock:
+            self.logs.append(line)
+            ev, subs = self._append_event_locked("log", {"line": line})
+        for q in subs:
+            self._put(q, ev)
 
-    def snapshot(self, include_logs=False):
+    def _snapshot_unlocked(self, include_logs=False):
         d = {
-            "id": self.id, "job": self.job, "label": self.label, "args": self.args,
-            "state": self.state, "progress": self.progress, "phase": self.phase,
+            "id": self.id, "job": self.job, "label": self.label, "args": dict(self.args),
+            "state": self.state, "progress": dict(self.progress), "phase": self.phase,
             "result": self.result, "error": self.error, "returncode": self.returncode,
             "created_at": self.created_at, "started_at": self.started_at,
             "finished_at": self.finished_at, "seq": self._seq,
@@ -88,6 +94,20 @@ class Task:
         if include_logs:
             d["logs"] = list(self.logs)
         return d
+
+    def snapshot(self, include_logs=False):
+        with self._lock:
+            return self._snapshot_unlocked(include_logs=include_logs)
+
+    def events_since(self, last_seq=0):
+        with self._lock:
+            evs = [ev for ev in self.events if ev["seq"] > last_seq]
+            state = self.state
+        return evs, state
+
+    def current_state(self):
+        with self._lock:
+            return self.state
 
     # ---- 订阅（SSE）----
     def subscribe(self):
@@ -132,9 +152,14 @@ class TaskManager:
         return [t.snapshot() for t in items[-limit:][::-1]]
 
     def create(self, job, args=None, label=None):
+        from . import job as jobmod
+
         with self._lock:
             if self._running is not None:
                 raise TaskBusy(self._running)
+            if job not in getattr(jobmod, "LOCK_EXEMPT_JOBS", ()):
+                if jobmod.peek_job_lock():
+                    raise RuntimeError("外部计划任务或后台作业正在运行，请稍后重试")
             t = Task(job, args, label)
             self._tasks[t.id] = t
             self._running = t
@@ -144,31 +169,37 @@ class TaskManager:
         threading.Thread(target=self._run, args=(t,), name=f"task-{t.id}", daemon=True).start()
         return t
 
+    @staticmethod
+    def _terminate_proc(proc):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+        def _kill():
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_kill, daemon=True).start()
+
     def cancel(self, task_id):
         t = self.get(task_id)
         if t is None:
             return None
-        if t.state not in ACTIVE_STATES:
-            return t.snapshot()
-        t._cancel_requested = True
-        proc = t._proc
+        with t._lock:
+            if t.state not in ACTIVE_STATES:
+                return t._snapshot_unlocked()
+            t._cancel_requested = True
+            proc = t._proc
+            snap = t._snapshot_unlocked()
         if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
-            def _kill():
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
-            threading.Thread(target=_kill, daemon=True).start()
-        return t.snapshot()
+            self._terminate_proc(proc)
+        return snap
 
     # ---- 执行 ----
     def shutdown(self):
@@ -178,17 +209,31 @@ class TaskManager:
             self.cancel(t.id)
 
     def _run(self, task):
-        if task._cancel_requested:
-            task.state = "cancelled"
-            task.started_at = time.time()
-            task.finished_at = time.time()
-            task.log("[task] 已取消")
-            task._emit("state", task.snapshot())
+        with task._lock:
+            if task._cancel_requested:
+                now = time.time()
+                task.state = "cancelled"
+                task.started_at = now
+                task.finished_at = now
+                task.logs.append("[task] 已取消")
+                ev1, subs1 = task._append_event_locked("log", {"line": "[task] 已取消"})
+                ev2, subs2 = task._append_event_locked("state", task._snapshot_unlocked())
+                early_cancel = True
+            else:
+                task.state = "running"
+                task.started_at = time.time()
+                ev1, subs1 = task._append_event_locked("state", task._snapshot_unlocked())
+                ev2, subs2 = None, []
+                early_cancel = False
+        for q in subs1:
+            task._put(q, ev1)
+        if ev2 is not None:
+            for q in subs2:
+                task._put(q, ev2)
+        if early_cancel:
             self._finish(task)
             return
-        task.state = "running"
-        task.started_at = time.time()
-        task._emit("state", task.snapshot())
+
         try:
             proc = subprocess.Popen(
                 paths.job_command(task.job, task.args),
@@ -197,19 +242,26 @@ class TaskManager:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if _is_win() else 0,
             )
         except Exception as e:
-            task.state = "error"
-            task.error = f"启动失败: {e}"
-            task.log(task.error)
-            task.finished_at = time.time()
-            task._emit("state", task.snapshot())
+            err_msg = f"启动失败: {e}"
+            with task._lock:
+                task.state = "error"
+                task.error = err_msg
+                task.finished_at = time.time()
+                task.logs.append(err_msg)
+                ev_log, subs_log = task._append_event_locked("log", {"line": err_msg})
+                ev_st, subs_st = task._append_event_locked("state", task._snapshot_unlocked())
+            for q in subs_log:
+                task._put(q, ev_log)
+            for q in subs_st:
+                task._put(q, ev_st)
             self._finish(task)
             return
-        task._proc = proc
-        if task._cancel_requested:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+
+        with task._lock:
+            task._proc = proc
+            cancel_now = task._cancel_requested
+        if cancel_now:
+            self._terminate_proc(proc)
         try:
             for raw in proc.stdout:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -218,18 +270,27 @@ class TaskManager:
         except Exception as e:
             task.log(f"[task] 读取输出中断: {e}")
         rc = proc.wait()
-        task.returncode = rc
-        task.finished_at = time.time()
-        if task._cancel_requested:
-            task.state = "cancelled"
-            task.log("[task] 已取消")
-        elif rc == 0:
-            task.state = "done"
-        else:
-            task.state = "error"
-            if not task.error:
-                task.error = f"进程退出码 {rc}"
-        task._emit("state", task.snapshot())
+        with task._lock:
+            task.returncode = rc
+            task.finished_at = time.time()
+            ev_log = None
+            subs_log = []
+            if task._cancel_requested:
+                task.state = "cancelled"
+                task.logs.append("[task] 已取消")
+                ev_log, subs_log = task._append_event_locked("log", {"line": "[task] 已取消"})
+            elif rc == 0:
+                task.state = "done"
+            else:
+                task.state = "error"
+                if not task.error:
+                    task.error = f"进程退出码 {rc}"
+            ev_st, subs_st = task._append_event_locked("state", task._snapshot_unlocked())
+        if ev_log is not None:
+            for q in subs_log:
+                task._put(q, ev_log)
+        for q in subs_st:
+            task._put(q, ev_st)
         self._finish(task)
 
     def _finish(self, task):
@@ -250,21 +311,27 @@ class TaskManager:
                 return
             if type_ == "state":
                 return  # state 只由 TaskManager 自己发，忽略子进程伪造
-            if type_ == "progress" and isinstance(data, dict):
-                task.progress = {"i": int(data.get("i") or 0), "n": int(data.get("n") or 0),
-                                 "code": str(data.get("code") or "")}
-            elif type_ == "phase":
-                task.phase = data
-            elif type_ == "result":
-                task.result = data
-            elif type_ == "error":
-                task.error = (data or {}).get("message") if isinstance(data, dict) else str(data)
-            task._emit(type_, data)
+            with task._lock:
+                if type_ == "progress" and isinstance(data, dict):
+                    task.progress = {"i": int(data.get("i") or 0), "n": int(data.get("n") or 0),
+                                     "code": str(data.get("code") or "")}
+                elif type_ == "phase":
+                    task.phase = data
+                elif type_ == "result":
+                    task.result = data
+                elif type_ == "error":
+                    task.error = (data or {}).get("message") if isinstance(data, dict) else str(data)
+                ev_out, subs = task._append_event_locked(type_, data)
+            for q in subs:
+                task._put(q, ev_out)
             return
         m = PROGRESS_RE.match(line)
         if m:
-            task.progress = {"i": int(m.group(1)), "n": int(m.group(2)), "code": m.group(3).strip()}
-            task._emit("progress", task.progress)
+            with task._lock:
+                task.progress = {"i": int(m.group(1)), "n": int(m.group(2)), "code": m.group(3).strip()}
+                ev_out, subs = task._append_event_locked("progress", dict(task.progress))
+            for q in subs:
+                task._put(q, ev_out)
             return
         task.log(line)
 

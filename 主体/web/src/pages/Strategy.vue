@@ -41,9 +41,22 @@ async function load() {
   } catch {
     hist.value = { days: [] }
   }
-  if (last.value && !selected.value) {
-    const first = last.value.rec?.[0] || last.value.watch?.[0]
-    if (first) select(first)
+  if (last.value) {
+    const all = [...(last.value.rec || []), ...(last.value.watch || [])]
+    const cur = selected.value ? all.find((s) => String(s.code) === selected.value) : null
+    if (cur) {
+      await select(cur)
+    } else {
+      const first = last.value.rec?.[0] || last.value.watch?.[0]
+      if (first) await select(first)
+      else {
+        selected.value = ''
+        kline.value = null
+      }
+    }
+  } else {
+    selected.value = ''
+    kline.value = null
   }
 }
 

@@ -3,7 +3,10 @@
 import os
 import sys
 import shutil
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PROJ_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for _p in (os.path.join(_PROJ_ROOT, "main_body"), _PROJ_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from config import settings as cfg
 
 if __name__ == "__main__":

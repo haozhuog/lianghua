@@ -7,15 +7,147 @@ stdout 协议（TaskManager 逐行解析）：
   其余行                  日志
 退出码：0 正常；1 异常（已额外发 @@EVENT error）；被 TaskManager terminate 时由其标记 cancelled
 """
+import contextlib
 import datetime
 import importlib.util
 import json
 import os
 import shutil
 import sys
+import threading
+import time
 import traceback
 
 from config import settings as cfg
+
+LOCK_EXEMPT_JOBS = frozenset({"watch_loop"})
+_JOB_LOCK_THREAD_LOCK = threading.Lock()
+_JOB_LOCK_DEPTH = 0
+_JOB_LOCK_PATH = None
+
+
+def _job_lock_file():
+    cache_dir = getattr(cfg, "CACHE_DIR", None)
+    if not cache_dir:
+        from config import app_paths
+        cache_dir = os.path.join(app_paths.app_home(), "data", "cache")
+    return os.path.join(cache_dir, ".job.lock")
+
+
+def _try_lock_fd(fd):
+    if sys.platform == "win32":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd):
+    if sys.platform == "win32":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def peek_job_lock():
+    """非阻塞探测当前是否有跨进程任务持有 .job.lock（本进程已持有时返回 False）。"""
+    global _JOB_LOCK_DEPTH
+    with _JOB_LOCK_THREAD_LOCK:
+        if _JOB_LOCK_DEPTH > 0:
+            return False
+    p = _job_lock_file()
+    if not os.path.exists(p):
+        return False
+    fd = None
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b" ")
+        _try_lock_fd(fd)
+        _unlock_fd(fd)
+        return False
+    except OSError:
+        return True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def job_process_lock(job_name="", blocking=True, log=None, poll_interval=0.25):
+    """跨进程批处理文件锁：阻止计划任务 --job daily 与界面触发的任务并发读写磁盘。"""
+    global _JOB_LOCK_DEPTH, _JOB_LOCK_PATH
+    if job_name in LOCK_EXEMPT_JOBS:
+        yield
+        return
+    p = _job_lock_file()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+
+    with _JOB_LOCK_THREAD_LOCK:
+        if _JOB_LOCK_DEPTH > 0 and _JOB_LOCK_PATH == os.path.abspath(p):
+            _JOB_LOCK_DEPTH += 1
+            reentrant = True
+        else:
+            reentrant = False
+
+    if reentrant:
+        try:
+            yield
+        finally:
+            with _JOB_LOCK_THREAD_LOCK:
+                _JOB_LOCK_DEPTH -= 1
+                if _JOB_LOCK_DEPTH == 0:
+                    _JOB_LOCK_PATH = None
+        return
+
+    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    if os.fstat(fd).st_size == 0:
+        os.write(fd, b" ")
+    acquired = False
+    warned = False
+    try:
+        while True:
+            try:
+                _try_lock_fd(fd)
+                acquired = True
+                break
+            except OSError:
+                if not blocking:
+                    raise RuntimeError("已有另一个量化后台任务/计划任务正在运行")
+                if not warned:
+                    warned = True
+                    msg = "[锁] 检测到另一个后台或计划任务正在运行，等待其释放互斥锁..."
+                    if log is not None:
+                        log(msg)
+                    else:
+                        print(msg, flush=True)
+                time.sleep(poll_interval)
+        with _JOB_LOCK_THREAD_LOCK:
+            _JOB_LOCK_DEPTH += 1
+            _JOB_LOCK_PATH = os.path.abspath(p)
+        yield
+    finally:
+        if acquired:
+            with _JOB_LOCK_THREAD_LOCK:
+                _JOB_LOCK_DEPTH = max(0, _JOB_LOCK_DEPTH - 1)
+                if _JOB_LOCK_DEPTH == 0:
+                    _JOB_LOCK_PATH = None
+            try:
+                _unlock_fd(fd)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 class JobContext:
@@ -108,64 +240,23 @@ def _count_local():
 
 
 def job_strategy2(ctx, args):
-    """策略2 全流程（同 分析面板._run_strategy）：加载→分析→去重→分池→记录→enrich→缓存→前向→推送"""
-    from core import data_processor as dp
-    from core import strategy2, pool_manager, report, signal_history, forward_log
+    """策略2 全流程（复用 core.runner.run_strategy2）"""
+    from core import runner
 
-    push = bool(args.get("push", True))
-    name = "策略2"
-    data_dict = dp.load_all_clean()
-    if not data_dict:
-        ctx.log("无可用数据")
-        ctx.result({"ok": False, "message": "无可用数据"})
-        return
-    ctx.log(f"成功加载 {len(data_dict)} 只")
-    ctx.phase("analyze")
-    results, ms, msc = strategy2.analyze_all(data_dict)
-    if not results:
-        ctx.log(f"市场情绪 {ms:.0f}/100   市场评分 {msc:.0f}/100")
-        ctx.log("无有效结果")
-        ctx.result({"ok": True, "empty": True, "senti": ms, "score": msc, "watch": [], "rec": []})
-        return
-    ctx.log(f"市场情绪 {ms:.0f}/100   市场评分 {msc:.0f}/100")
-    ctx.event("phase", {"name": "pools", "senti": ms, "score": msc})
-    results = pool_manager.dedup_similar(results, report.get_etf_name)
-    wr, rr = pool_manager.split_pools(results, name, 5, 3, 6, strategy2.EXCLUDE_CODES)
-    for r in wr + rr:
-        r["_name"] = r.get("_name") or report.get_etf_name(r["code"])
-    signal_history.record_today(name, [r["code"] for r in wr] + [r["code"] for r in rr])
-    watch = [report.enrich(r, data_dict, True) for r in wr]
-    rec = [report.enrich(r, data_dict, False) for r in rr]
-    report.print_pools(name, watch, rec)
-    try:
-        report.save_push_cache(name, watch, rec, ms, msc, data_dict)
-        ctx.log("推送缓存已更新: " + os.path.join(cfg.CACHE_DIR, "last_push.json"))
-    except Exception:
-        ctx.log("[警告] 写推送缓存失败，推送信息仍为上一次快照")
-        traceback.print_exc()
-    try:
-        _n, msg = forward_log.record(wr, rr, data_dict)
-        ctx.log("前向记录: " + msg)
-    except Exception as e:
-        ctx.log(f"[警告] 前向记录写入失败: {e}")
-    pushed = False
-    push_message = ""
-    if push:
-        pushed, push_message = report.push(name, watch, rec, ms, msc)
-        ctx.log("推送成功" if pushed else f"推送失败: {push_message}")
-    else:
-        ctx.log("已跳过微信推送（push=false）")
-    try:
-        dp.clean_qfq_cache({s["code"] for s in watch + rec})
-    except Exception:
-        pass
-    result = {"ok": True, "senti": ms, "score": msc,
-              "watch": [s["code"] for s in watch], "rec": [s["code"] for s in rec],
-              "pushed": bool(pushed), "push_message": push_message}
-    if push and not pushed:
-        result["ok"] = False
-        result["message"] = f"推送失败: {push_message}"
-    ctx.result(result)
+    def _on_phase(name, **extra):
+        if name == "analyze":
+            ctx.phase(name)
+        else:
+            ctx.event("phase", {"name": name, **extra})
+
+    res = runner.run_strategy2(
+        strategy_name="策略2",
+        push_title="策略2",
+        push=bool(args.get("push", True)),
+        log=ctx.log,
+        on_phase=_on_phase,
+    )
+    ctx.result(res)
 
 
 def job_push_last(ctx, args):
@@ -223,7 +314,8 @@ def job_watch_loop(ctx, args):
     from core import watcher
     codes = args.get("codes") or []
     levels = args.get("levels") or {}
-    interval = int(args.get("interval") or 60)
+    interval = max(10, int(args.get("interval") or 60))
+    push = bool(args.get("push", False))
     stop_file = args.get("stop_file")
     if isinstance(codes, str):
         codes = [codes]
@@ -242,17 +334,8 @@ def job_watch_loop(ctx, args):
                             "analysis": _jsonable(a), "bars": _bars(df)})
 
     ctx.phase("watch")
-    for code in codes:
-        lv = levels.get(code) or {}
-        try:
-            df = watcher.refresh(code)
-            a = watcher.analyze(code, df, lv.get("stop"), lv.get("target"), lv.get("name", ""))
-            for line in watcher.format_lines(a):
-                ctx.log(line)
-            on_data(a, df)
-        except Exception as e:
-            ctx.log(f"[信息跟踪] {code} 出错: {e}")
-    watcher.loop(codes, levels, interval, out=out, push=False,
+    # 由 watcher.loop 统一驱动首轮抓取、on_data 推送与告警持久化，避免首轮重复拉取
+    watcher.loop(codes, levels, interval, out=out, push=push,
                  should_stop=should_stop, on_data=on_data)
     ctx.result({"ok": True, "stopped": True})
 
@@ -359,8 +442,18 @@ def job_backup_create(ctx, args):
 
 
 def job_backup_restore(ctx, args):
+    from pathlib import Path
     from core import backup as bk
-    n = bk.restore_snapshot(args["path"], bool(args.get("code_only")), log=ctx.log)
+    bdir = bk.backup_dir().resolve()
+    p = Path(str(args.get("path") or "")).resolve()
+    if p.parent != bdir or not bk.NAME_RE.match(p.name) or not p.is_file():
+        raise ValueError(f"非法或不存在的快照路径: {args.get('path')}")
+    n = bk.restore_snapshot(
+        str(p),
+        bool(args.get("code_only")),
+        log=ctx.log,
+        protect=bk.DEFAULT_PROTECT,
+    )
     ctx.result({"ok": True, "restored": n})
 
 
@@ -379,8 +472,9 @@ def job_git_commit(ctx, args):
 
 
 def job_clear_cache(ctx, args):
-    """同 分析面板.on_clear_cache：保留 forward_records / watch_* / ui_state / history_*"""
-    keep_files = {"ui_state.json", "forward_records.json", "watch_state.json", "watch_alert.log"}
+    """同 分析面板.on_clear_cache：保留 forward_records / watch_* / ui_state / server.port / .job.lock / history_*"""
+    keep_files = {"ui_state.json", "forward_records.json", "watch_state.json",
+                  "watch_alert.log", "server.port", ".job.lock"}
     removed = 0
     if os.path.exists(cfg.CACHE_DIR):
         for f in os.listdir(cfg.CACHE_DIR):
@@ -403,7 +497,7 @@ def job_clear_cache(ctx, args):
                                 removed += 1
             except Exception as e:
                 ctx.log(f"跳过 {f}: {e}")
-    ctx.log(f"缓存已清空（{removed} 项；保留前向台账、观察池历史、跟踪状态、ui_state.json、每日日志）")
+    ctx.log(f"缓存已清空（{removed} 项；保留前向台账、观察池历史、跟踪状态、ui_state.json、server.port、每日日志）")
     ctx.result({"ok": True, "removed": removed})
 
 
@@ -436,7 +530,8 @@ def run_job(name, args):
     fn = JOBS.get(name)
     if fn is None:
         raise KeyError(f"未知 job: {name}（可用: {', '.join(JOBS)}）")
-    fn(JobContext(), args or {})
+    with job_process_lock(name):
+        fn(JobContext(), args or {})
 
 
 def main(argv=None):
@@ -459,7 +554,8 @@ def main(argv=None):
         fn = JOBS.get(name)
         if fn is None:
             raise KeyError(f"未知 job: {name}（可用: {', '.join(JOBS)}）")
-        fn(ctx, args)
+        with job_process_lock(name, log=ctx.log):
+            fn(ctx, args)
         if ctx.failed:
             msg = ctx.failure or "任务返回失败"
             print("@@EVENT " + json.dumps({"type": "error", "data": {"message": msg}},

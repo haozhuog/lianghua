@@ -28,7 +28,12 @@ export const api = {
 /** 订阅任务事件（SSE）：回放 + 实时，服务端发 `event: end` 时关闭 */
 export function connectEvents(taskId, { onEvent, onEnd, onError }) {
   const es = new EventSource(`/api/tasks/${taskId}/events`)
+  let failures = 0
+  es.onopen = () => {
+    failures = 0
+  }
   es.onmessage = (e) => {
+    failures = 0
     try {
       onEvent(JSON.parse(e.data))
     } catch (err) {
@@ -36,11 +41,14 @@ export function connectEvents(taskId, { onEvent, onEnd, onError }) {
     }
   }
   es.addEventListener('end', () => {
+    failures = 0
     es.close()
     onEnd && onEnd()
   })
   es.onerror = (e) => {
-    onError && onError(e)
+    failures += 1
+    const closed = typeof EventSource !== 'undefined' && es.readyState === EventSource.CLOSED
+    onError && onError(e, { failures, closed })
   }
   return es
 }

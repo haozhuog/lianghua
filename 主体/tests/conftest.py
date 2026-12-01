@@ -1,6 +1,19 @@
-"""pytest 公共夹具：把 主体/ 与 主体/main_body/ 加入 sys.path，隔离到临时 QUANT_HOME。"""
+"""pytest 公共夹具：把 主体/ 与 主体/main_body/ 加入 sys.path，在导入业务模块前隔离到临时 QUANT_HOME。"""
+import atexit
+import os
 import pathlib
+import shutil
 import sys
+import tempfile
+
+_SESSION_HOME = None
+if not os.environ.get("QUANT_HOME"):
+    _SESSION_HOME = tempfile.mkdtemp(prefix="quant_pytest_session_")
+    for _sub in (("data", "ETF"), ("data", "cache"), ("data", "holdings"),
+                 ("config",), ("归档", "backup")):
+        os.makedirs(os.path.join(_SESSION_HOME, *_sub), exist_ok=True)
+    os.environ["QUANT_HOME"] = _SESSION_HOME
+    atexit.register(lambda d=_SESSION_HOME: shutil.rmtree(d, ignore_errors=True))
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 for p in (str(ROOT / "main_body"), str(ROOT)):

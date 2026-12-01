@@ -55,4 +55,4 @@ def test_scheduler_api_on_linux(client, monkeypatch):
     monkeypatch.setattr(scheduler, "supported", lambda: False)
     assert client.get("/api/scheduler").status_code == 200
     assert client.post("/api/scheduler", json={"time": "15:40"}).status_code == 400
-    assert client.delete("/api/scheduler").status_code == 400
+    assert client.delete("/api/scheduler", headers={"Content-Type": "application/json"}).status_code == 400

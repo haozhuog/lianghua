@@ -275,7 +275,7 @@ def test_task_api_and_sse_replay(client, fake_cmd):
 
     assert client.get("/api/tasks").json()["tasks"][0]["id"] == tid
     assert client.get(f"/api/tasks/{tid}?logs=1").json()["logs"]
-    assert client.post(f"/api/tasks/{tid}/cancel").json()["ok"] is False
+    assert client.post(f"/api/tasks/{tid}/cancel", json={}).json()["ok"] is False
     assert client.get("/api/tasks/zzz").status_code == 404
 
 
@@ -285,5 +285,5 @@ def test_task_api_busy_returns_409(client, fake_cmd):
     assert r.status_code == 200
     time.sleep(0.3)
     assert client.post("/api/tasks", json={"job": "holdings_check"}).status_code == 409
-    client.post(f"/api/tasks/{r.json()['id']}/cancel")
+    client.post(f"/api/tasks/{r.json()['id']}/cancel", json={})
     wait_terminal(client.app.state.tasks.get(r.json()["id"]))

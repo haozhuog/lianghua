@@ -44,6 +44,16 @@ restore_snapshot = _bk.restore_snapshot
 delete_snapshots = _bk.delete_snapshots
 
 
+def _open_local_dir(path):
+    p = str(path)
+    if sys.platform == "win32":
+        os.startfile(p)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ==================== 界面风格（同量化面板）====================
 
 C = {
@@ -479,7 +489,8 @@ class BackupPanel:
         if not messagebox.askyesno("确认回档", msg, parent=self.root):
             return
         path = s["path"]
-        self._run_bg("回档", lambda log: restore_snapshot(path, code_only, log))
+        self._run_bg("回档", lambda log: restore_snapshot(
+            path, code_only, log, protect=_bk.DEFAULT_PROTECT))
 
     def on_view(self):
         sel = self._selected()
@@ -491,7 +502,7 @@ class BackupPanel:
 
     def on_open_dir(self):
         try:
-            subprocess.Popen(["xdg-open", str(BDIR)])
+            _open_local_dir(BDIR)
         except Exception as e:
             self.log_write(f"打开失败: {e}\n备份目录: {BDIR}\n")
 
@@ -799,12 +810,7 @@ class GitPanel:
 
     def on_open(self):
         try:
-            if sys.platform == "win32":
-                os.startfile(ROOT)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", ROOT])
-            else:
-                subprocess.Popen(["xdg-open", ROOT])
+            _open_local_dir(ROOT)
         except Exception as e:
             self.log("打开失败: " + str(e))
 

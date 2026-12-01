@@ -25,9 +25,13 @@ def create_backup(request: Request, body: dict = Body(default=None)):
 
 def _safe_name(name):
     name = str(name or "").strip()
-    if not re.match(bk.NAME_RE, name):
+    if ("/" in name or "\\" in name or ".." in name or "\x00" in name
+            or not re.match(bk.NAME_RE, name)):
         raise HTTPException(400, f"非法快照名: {name}")
-    p = bk.backup_dir() / name
+    bdir = bk.backup_dir().resolve()
+    p = (bdir / name).resolve()
+    if p.parent != bdir:
+        raise HTTPException(400, f"非法快照名: {name}")
     if not p.is_file():
         raise HTTPException(404, f"快照不存在: {name}")
     return p

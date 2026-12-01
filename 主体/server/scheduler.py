@@ -5,6 +5,7 @@ Windows 计划任务（schtasks）：注册 / 查询 / 删除 QuantPanel-Daily
 只能在 Windows 上真正执行；其它平台 supported()=False，接口仍可拼装参数供测试。
 """
 import locale
+import ntpath
 import os
 import re
 import subprocess
@@ -136,19 +137,52 @@ def query():
     info["fields"] = fields
     cmd = fields.get("task_to_run") or ""
     info["command"] = cmd
-    info["stale"] = bool(cmd) and (os.path.basename(paths.exe_path()) not in cmd
-                                   or not _same_dir(cmd))
+    info["stale"] = bool(cmd) and (
+        os.path.basename(paths.exe_path()).lower() not in cmd.lower()
+        or not _same_dir(cmd)
+    )
     return info
 
 
+def _split_cmd_tokens(cmd):
+    """拆分命令行同时保留 Windows 反斜杠；兼容带引号与无引号路径。"""
+    tokens = []
+    for m in re.finditer(r'"([^"]+)"|(\S+)', cmd or ""):
+        tokens.append(m.group(1) if m.group(1) is not None else m.group(2))
+    return tokens
+
+
+def _path_mod(p):
+    return ntpath if (len(p) >= 2 and p[1] == ":" or "\\" in p) else os.path
+
+
+def _norm_full(p):
+    m = _path_mod(p)
+    return m.normcase(m.normpath(m.abspath(p) if m is os.path else p))
+
+
+def _norm_dir(p):
+    m = _path_mod(p)
+    return _norm_full(m.dirname(p))
+
+
 def _same_dir(cmd):
-    """计划任务里的 exe 路径是否仍是当前目录（整个文件夹被移动过就不一致）"""
-    m = re.search(r'"([^"]+)"', cmd)
-    if not m:
+    """计划任务命令里的可执行文件与入口脚本路径是否仍匹配当前位置。"""
+    tokens = _split_cmd_tokens(cmd)
+    if not tokens:
         return False
     try:
-        return os.path.normcase(os.path.dirname(os.path.abspath(m.group(1)))) == \
-            os.path.normcase(os.path.dirname(os.path.abspath(paths.exe_path())))
+        if _norm_dir(tokens[0]) != _norm_dir(paths.exe_path()):
+            return False
+        if not paths.is_frozen():
+            expected_script = _norm_full(_path_mod(paths.source_root()).join(
+                paths.source_root(), "desktop.py"))
+            script_tok = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            if not script_tok:
+                return False
+            if _norm_full(script_tok) != expected_script:
+                return False
+        return True
     except Exception:
         return False
 

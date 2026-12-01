@@ -35,7 +35,7 @@ def show_tree(path, prefix="", max_depth=4, depth=0):
 
 if __name__ == "__main__":
     print(f"\n项目根目录: {ROOT}\n")
-    print(f"{ROOT.name}/")
+    print(f"{os.path.basename(ROOT)}/")
     show_tree(ROOT)
     print()
     input("按回车键关闭...")

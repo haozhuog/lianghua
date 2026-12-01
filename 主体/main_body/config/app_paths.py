@@ -11,9 +11,13 @@ app_home() 三级优先：
   归档/backup/     快照
   config/          app_config.json（用户配置）与 secret.json（凭据，不进版本库）
 """
+import contextlib
 import json
 import os
 import sys
+import threading
+
+_CONFIG_THREAD_LOCK = threading.Lock()
 
 DEFAULTS = {
     "capital": None,        # None → 沿用 settings.CAPITAL 默认值
@@ -59,16 +63,65 @@ def load_app_config():
     return cfg
 
 
+@contextlib.contextmanager
+def _locked_config(lock_name):
+    """线程锁 + 跨进程文件锁，保护配置读-改-写原子性。"""
+    cfg_dir = config_dir()
+    os.makedirs(cfg_dir, exist_ok=True)
+    lock_path = os.path.join(cfg_dir, lock_name)
+    with _CONFIG_THREAD_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b" ")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+
+
 def save_app_config(patch):
-    """合并写入用户配置（先写 .tmp 再 os.replace）。返回写入后的完整配置。"""
-    cfg = load_app_config()
-    cfg.update({k: v for k, v in patch.items() if k in DEFAULTS})
-    os.makedirs(config_dir(), exist_ok=True)
-    tmp = config_file() + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, config_file())
-    return cfg
+    """并发加锁合并写入用户配置（唯一临时文件 + os.replace）。返回写入后的完整配置。"""
+    with _locked_config(".app_config.lock"):
+        cfg = load_app_config()
+        cfg.update({k: v for k, v in patch.items() if k in DEFAULTS})
+        _atomic_write_json(config_file(), cfg)
+        return cfg
 
 
 def secret_candidates():
@@ -101,11 +154,8 @@ def read_secret():
 
 
 def write_secret(data):
-    """整文件写入 secret.json（原子替换）。只允许写默认位置，不碰环境变量/旧位置。"""
+    """整文件加锁写入 secret.json（唯一临时文件 + 原子替换）。只允许写默认位置，不碰环境变量/旧位置。"""
     path = os.path.join(config_dir(), "secret.json")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    with _locked_config(".secret.lock"):
+        _atomic_write_json(path, data)
     return path
