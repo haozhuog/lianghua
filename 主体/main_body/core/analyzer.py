@@ -7,7 +7,6 @@
 """
 import pandas as pd
 import numpy as np
-from config import settings as cfg
 from tqdm import tqdm
 
 
@@ -63,138 +62,136 @@ def add_indicators(df):
 
 # ==================== 技术面评分 ====================
 
-def calc_tech_score(row, df=None):
-    """技术面评分（满分100）
-    均线排列40 + MACD 30 + RSI 15 + 布林带15
-    MACD改为5档（含接近金叉逻辑）
-    """
-    score = 0
-
-    # ===== 均线排列（40分）=====
-    ma5, ma10, ma20, ma60 = row["MA5"], row["MA10"], row["MA20"], row["MA60"]
+def _ma_score(ma5, ma10, ma20, ma60):
+    """均线排列（满分 40）"""
     if pd.isna(ma60):
         return 0
     if ma5 > ma10 > ma20 > ma60:
-        score += 40
-    elif ma5 > ma10 > ma20:
-        score += 30
-    elif ma5 > ma20:
-        score += 20
-    else:
-        score += 5
+        return 40
+    if ma5 > ma10 > ma20:
+        return 30
+    if ma5 > ma20:
+        return 20
+    return 5
 
-    # ===== MACD（30分）=====
-    macd_score = 0
-    if df is not None and len(df) >= 3:
-        dif_now = df["DIF"].iloc[-1]
-        dea_now = df["DEA"].iloc[-1]
-        macd_now = df["MACD"].iloc[-1]
-        macd_prev = df["MACD"].iloc[-2]
-        macd_prev2 = df["MACD"].iloc[-3]
 
-        if pd.isna(macd_now) or pd.isna(macd_prev) or pd.isna(macd_prev2):
-            pass
-        elif dif_now > dea_now:
-            # 金叉分支
-            if macd_now > macd_prev > macd_prev2:
-                macd_score = 30  # 金叉+红柱放大（MACD 满分 30）
-            elif macd_now > 0:
-                macd_score = 25  # 金叉且红柱
-            else:
-                macd_score = 20  # 零轴下金叉
-        else:
-            # 未金叉分支
-            dif_prev = df["DIF"].iloc[-2]
-            dea_prev = df["DEA"].iloc[-2]
-            # 刚死叉判断
-            if not pd.isna(dif_prev) and not pd.isna(dea_prev):
-                if dif_prev > dea_prev and dif_now < dea_now:
-                    macd_score = 0  # 刚死叉
-                else:
-                    # 差值连续2天缩小？
-                    diff_now = abs(dif_now - dea_now)
-                    diff_prev = abs(dif_prev - dea_prev)
-                    diff_prev2 = abs(df["DIF"].iloc[-3] - df["DEA"].iloc[-3]) if len(df) >= 4 else diff_prev
+def _macd_near_cross_checks(df):
+    """接近金叉时的三条确认（量能/形态/站上MA5），返回 0~3
 
-                    if diff_now < diff_prev < diff_prev2:
-                        # 接近金叉，检查确认条件
-                        checks = 0
-                        # 确认1：量能不萎缩
-                        vol_ma5 = df["成交量"].iloc[-5:].mean()
-                        if vol_ma5 > 0 and df["成交量"].iloc[-1] >= vol_ma5 * 0.8:
-                            checks += 1
-                        # 确认2：形态企稳
-                        body = abs(df["收盘"].iloc[-1] - df["开盘"].iloc[-1])
-                        lower = min(df["开盘"].iloc[-1], df["收盘"].iloc[-1]) - df["最低"].iloc[-1]
-                        if body < 0.001 or (body > 0 and lower / body > 1):
-                            checks += 1
-                        # 确认3：站上MA5
-                        if df["收盘"].iloc[-1] >= df["MA5"].iloc[-1]:
-                            checks += 1
+    E-66：从 calc_tech_score 抽出的纯函数，原逻辑逐行保留（含下影线形态）。
+    """
+    checks = 0
+    vol_ma5 = df["成交量"].iloc[-5:].mean()
+    if vol_ma5 > 0 and df["成交量"].iloc[-1] >= vol_ma5 * 0.8:
+        checks += 1
+    body = abs(df["收盘"].iloc[-1] - df["开盘"].iloc[-1])
+    lower = min(df["开盘"].iloc[-1], df["收盘"].iloc[-1]) - df["最低"].iloc[-1]
+    if body < 0.001 or (body > 0 and lower / body > 1):
+        checks += 1
+    if df["收盘"].iloc[-1] >= df["MA5"].iloc[-1]:
+        checks += 1
+    return checks
 
-                        if checks >= 2:
-                            macd_score = 22
-                        else:
-                            macd_score = 15
-                    else:
-                        # 绿柱状态
-                        if macd_prev != 0:
-                            change = abs(macd_now - macd_prev) / abs(macd_prev)
-                        else:
-                            change = 1
-                        if macd_now < 0 and macd_now > macd_prev:
-                            # 绿柱还在缩短但没连续2天
-                            macd_score = 12
-                        elif macd_now < 0 and change < 0.1:
-                            macd_score = 10  # 绿柱持平
-                        elif macd_now < macd_prev:
-                            macd_score = 0  # 绿柱放大
-                        else:
-                            macd_score = 5
-    else:
-        # 没有df，用row里的简易判断
-        dif, dea, macd = row["DIF"], row["DEA"], row["MACD"]
-        if pd.isna(macd):
-            macd_score = 0
-        elif dif > dea and macd > 0:
-            macd_score = 25
-        elif dif > dea:
-            macd_score = 20
-        elif macd > 0:
-            macd_score = 10
 
-    score += macd_score
+def _macd_score_with_df(df):
+    """MACD 5 档评分（满分 30），依赖序列"""
+    if len(df) < 3:
+        return 0
+    dif_now, dea_now = df["DIF"].iloc[-1], df["DEA"].iloc[-1]
+    macd_now, macd_prev, macd_prev2 = df["MACD"].iloc[-1], df["MACD"].iloc[-2], df["MACD"].iloc[-3]
+    if pd.isna(macd_now) or pd.isna(macd_prev) or pd.isna(macd_prev2):
+        return 0
 
-    # ===== RSI（15分）=====
-    rsi = row["RSI"]
+    if dif_now > dea_now:
+        # 金叉分支
+        if macd_now > macd_prev > macd_prev2:
+            return 30          # 金叉 + 红柱放大
+        if macd_now > 0:
+            return 25          # 金叉且红柱
+        return 20              # 零轴下金叉
+
+    # 未金叉分支
+    dif_prev, dea_prev = df["DIF"].iloc[-2], df["DEA"].iloc[-2]
+    if not pd.isna(dif_prev) and not pd.isna(dea_prev) and dif_prev > dea_prev and dif_now < dea_now:
+        return 0               # 刚死叉
+    diff_now = abs(dif_now - dea_now)
+    diff_prev = abs(dif_prev - dea_prev)
+    diff_prev2 = abs(df["DIF"].iloc[-3] - df["DEA"].iloc[-3]) if len(df) >= 4 else diff_prev
+    if diff_now < diff_prev < diff_prev2:
+        # 接近金叉
+        return 22 if _macd_near_cross_checks(df) >= 2 else 15
+    # 绿柱状态
+    change = abs(macd_now - macd_prev) / abs(macd_prev) if macd_prev != 0 else 1
+    if macd_now < 0 and macd_now > macd_prev:
+        return 12              # 绿柱缩短但没连续两天
+    if macd_now < 0 and change < 0.1:
+        return 10              # 绿柱持平
+    if macd_now < macd_prev:
+        return 0               # 绿柱放大
+    return 5
+
+
+def _macd_score_from_row(row):
+    """没有 df 时用最后一行的简易判断"""
+    dif, dea, macd = row["DIF"], row["DEA"], row["MACD"]
+    if pd.isna(macd):
+        return 0
+    if dif > dea and macd > 0:
+        return 25
+    if dif > dea:
+        return 20
+    if macd > 0:
+        return 10
+    return 0
+
+
+def _rsi_score(rsi):
+    """RSI 区间打分（满分 15）"""
     if pd.isna(rsi):
-        pass
-    elif 40 <= rsi <= 60:
-        score += 15
-    elif 30 <= rsi < 40 or 60 < rsi <= 70:
-        score += 10
-    elif 20 <= rsi < 30 or 70 < rsi <= 80:
-        score += 5
+        return 0
+    if 40 <= rsi <= 60:
+        return 15
+    if 30 <= rsi < 40 or 60 < rsi <= 70:
+        return 10
+    if 20 <= rsi < 30 or 70 < rsi <= 80:
+        return 5
+    return 0
 
-    # ===== 布林带位置（15分）=====
-    pos = row["BOLL_POS"]
+
+def _boll_score(pos):
+    """布林带位置打分（满分 15）"""
     if pd.isna(pos):
-        pass
-    elif 0.3 <= pos <= 0.7:
-        score += 15
-    elif 0.2 <= pos < 0.3 or 0.7 < pos <= 0.8:
-        score += 10
-    elif 0.1 <= pos < 0.2 or 0.8 < pos <= 0.9:
-        score += 5
+        return 0
+    if 0.3 <= pos <= 0.7:
+        return 15
+    if 0.2 <= pos < 0.3 or 0.7 < pos <= 0.8:
+        return 10
+    if 0.1 <= pos < 0.2 or 0.8 < pos <= 0.9:
+        return 5
+    return 0
 
+
+def calc_tech_score(row, df=None):
+    """技术面评分（满分100）：均线 40 + MACD 30 + RSI 15 + 布林 15
+
+    E-66：原函数 46 行、4 段嵌套，拆成上面的纯函数；分数口径完全不变。
+    """
+    score = _ma_score(row["MA5"], row["MA10"], row["MA20"], row["MA60"])
+    if pd.isna(row["MA60"]):
+        return 0            # 均线不足时原实现直接返回 0
+    if df is not None and len(df) >= 3:
+        score += _macd_score_with_df(df)
+    else:
+        score += _macd_score_from_row(row)
+    score += _rsi_score(row["RSI"])
+    score += _boll_score(row["BOLL_POS"])
     return score
-
 
 
 def calc_market_sentiment(data_dict):
     up = down = 0
     rets = []
-    for code, df in data_dict.items():
+    for _code, df in data_dict.items():
         if len(df) < 2:
             continue
         prev = df["收盘"].iloc[-2]
@@ -264,6 +261,9 @@ def calc_fund_score(row, prev_close):
 
 
 # ==================== 基础赔率评分（作为因子的原始分）====================
+
+ODDS_BASIS = "s1_2atr_stop_4atr_target"
+
 
 def calc_odds_score(df, atr_mult_stop=2.0, atr_mult_target=4.0):
     row = df.iloc[-1]
@@ -379,6 +379,7 @@ def calc_risk_adjusted_levels(df, risk_score):
     odds = (target - price) / (price - stop_loss)
 
     return {
+        "odds_basis": ODDS_BASIS,
         "stop_loss": stop_loss,
         "target": target,
         "odds": odds,
@@ -392,66 +393,15 @@ def calc_risk_adjusted_levels(df, risk_score):
 # ==================== 硬条件检查 ====================
 
 def _eval_hist_match(df, top_k=20, min_gap=20, forward_days=10):
-    """快速向量化历史相似状态检验：同状态下未来 forward_days 日胜率≥50% 且均值为正"""
+    """历史相似状态检验（E-52：统一调用 pattern_match.hist_forward_edge，避免双份实现分叉）"""
     if df is None or len(df) < 60 + forward_days + top_k * 2:
         return False
-    close = pd.to_numeric(df["收盘"], errors="coerce")
-    vol = pd.to_numeric(df["成交量"], errors="coerce")
-    vol_s = close.pct_change().rolling(20).std() * np.sqrt(252)
-    mom_s = close / close.shift(20) - 1
-    if "RSI" in df.columns:
-        rsi_s = pd.to_numeric(df["RSI"], errors="coerce") / 100.0
-    else:
-        delta = close.diff()
-        ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-        al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-        rsi_s = (100 - 100 / (1 + ag / al.replace(0, np.nan))) / 100.0
-        rsi_s = rsi_s.where(al > 0, np.where(ag > 0, 1.0, 0.5))
-    if "BOLL_POS" in df.columns:
-        bp_s = pd.to_numeric(df["BOLL_POS"], errors="coerce")
-    else:
-        ma20 = close.rolling(20).mean()
-        sd20 = close.rolling(20).std()
-        bp_s = np.where(sd20 > 0, (close - (ma20 - 2 * sd20)) / (4 * sd20), 0.5)
-    vol_ma = vol.rolling(20).mean()
-    vr_s = np.where(vol_ma > 0, vol / vol_ma.replace(0, np.nan), 1.0)
-    fwd = close.shift(-forward_days) / close - 1
-
-    feats = np.column_stack([vol_s.to_numpy(float), mom_s.to_numpy(float),
-                             np.asarray(rsi_s, float), np.asarray(bp_s, float),
-                             np.asarray(vr_s, float)])
-    curr = feats[-1]
-    if not np.isfinite(curr).all():
+    from core import pattern_match as pm
+    res = pm.hist_forward_edge(df, top_k=top_k, min_gap=min_gap, forward_days=forward_days)
+    if res is None:
         return False
-    hist_end = len(df) - forward_days - 1
-    if hist_end <= 60:
-        return False
-    hist = feats[60:hist_end]
-    hist_fwd = fwd.to_numpy(float)[60:hist_end]
-    valid = np.isfinite(hist).all(axis=1) & np.isfinite(hist_fwd)
-    if valid.sum() < top_k * 2:
-        return False
-    h_valid = hist[valid]
-    f_valid = hist_fwd[valid]
-    orig_idx = np.flatnonzero(valid) + 60
-    mean = h_valid.mean(axis=0)
-    std = h_valid.std(axis=0)
-    std[std == 0] = 1.0
-    dists = np.sqrt(((((h_valid - mean) / std) - ((curr - mean) / std)) ** 2).sum(axis=1))
-    order = np.argsort(dists)
-    rets, used = [], []
-    for k in order:
-        idx = int(orig_idx[k])
-        if any(abs(idx - u) < min_gap for u in used):
-            continue
-        used.append(idx)
-        rets.append(float(f_valid[k]))
-        if len(rets) >= top_k:
-            break
-    if len(rets) < 5:
-        return False
-    arr = np.asarray(rets)
-    return bool((arr > 0).mean() >= 0.5 and arr.mean() > 0)
+    win_rate, avg_ret, _cnt = res
+    return bool(win_rate >= 0.5 and avg_ret > 0)
 
 
 def check_conditions(row, df, market_score, odds, min_score, hist_stats=None):
@@ -492,6 +442,7 @@ def check_conditions(row, df, market_score, odds, min_score, hist_stats=None):
 # ==================== 主分析流程 ====================
 
 def analyze_all(data_dict):
+    """策略1 全市场扫描：返回 (results, market_senti, market_score)，每条含 odds_s1 与 price_basis='hfq'。"""
     if not data_dict:
         return [], 50, 50
 
@@ -536,10 +487,13 @@ def analyze_all(data_dict):
             "senti": senti,
             "fund": fund,
             "odds_score": odds_score,
-            "base_odds": odds,
+            # E-53：两套赔率口径并存，字段名必须能区分——策略1 用 2×ATR 止损 / 4×ATR 目标
+            "odds_s1": odds,
+            "odds_basis": ODDS_BASIS,
             "satisfied": satisfied,
             "conditions": cond,
             "price": row["收盘"],
+            "price_basis": "hfq",     # E-51：策略1 用的是后复权收盘
             "atr": row["ATR"],
             "rsi": row["RSI"],
             "risk_score": risk_score,

@@ -223,7 +223,7 @@ def test_e05_local_host_and_csrf_protection(client):
     )
     assert r_no_hdr.status_code == 403
 
-    # Vite 开发代理同本机 Origin + JSON 头应允许通过
+    # Vite 开发代理同本机 Origin + JSON 头 + 正确 token 才允许通过（E-55）
     r_ok = client.post(
         "/api/holdings/buy",
         json={"code": "512670", "price": 1.2, "shares": 100},
@@ -234,6 +234,24 @@ def test_e05_local_host_and_csrf_protection(client):
         },
     )
     assert r_ok.status_code == 200
+
+    # 本机进程伪造同源请求但没有 token：以前会放行，现在必须 403（E-55）
+    r_no_token = client.post(
+        "/api/holdings/buy",
+        json={"code": "512670", "price": 1.2, "shares": 100},
+        headers={
+            "Host": "127.0.0.1:8765",
+            "Origin": "http://localhost:8765",
+            "Sec-Fetch-Site": "same-origin",
+            "X-CSRF-Token": "wrong-token",
+        },
+    )
+    assert r_no_token.status_code == 403
+    assert "CSRF" in r_no_token.json()["detail"]
+
+    # token 由 /api/csrf 下发且与 app.state 一致
+    issued = client.get("/api/csrf").json()["csrf"]
+    assert issued and issued == client.app.state.csrf_token
 
 
 def test_e06_clear_cache_preserves_server_port(home):

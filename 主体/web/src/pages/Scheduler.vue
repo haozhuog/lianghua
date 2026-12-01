@@ -75,7 +75,9 @@ onMounted(load)
 <template>
   <div class="page">
     <el-alert v-if="info && !supported" type="info" :closable="false" show-icon
-              title="当前系统不是 Windows，计划任务（schtasks）不可用。开发态可用下方「立即执行」测试每日流程。" />
+              :title="info.hint?.note || '当前系统不支持计划任务自动注册，开发态可用下方「立即执行」测试每日流程。'" />
+    <el-alert v-else-if="info && info.backend === 'cron' && !registered" type="info" :closable="false" show-icon
+              title="Linux/macOS 使用 crontab 定时执行；点击「注册」可直接写入，也可复制下方命令手动安装。" />
     <el-alert v-else-if="info && info.stale" type="warning" :closable="false" show-icon
               title="程序文件夹被移动过，计划任务里的路径已失效，请重新注册。"
               :description="info.command" />
@@ -120,9 +122,10 @@ onMounted(load)
         <el-button size="small" @click="load">刷新</el-button>
       </div>
       <div class="dim" style="font-size: 12px; margin-top: 8px">
-        计划任务由 Windows 任务计划程序在后台启动 <code>&lt;量化面板.exe&gt; --job daily</code>，不弹窗口；
-        若电脑在设定时间关机，下次开机不会自动补跑，可手动点「立即执行」。
+        {{ info?.hint?.note || '计划任务由系统定时调度在后台启动 <程序> --job daily，不弹窗口；若电脑在设定时间关机不会自动补跑，可手动点「立即执行」。' }}
       </div>
+      <div v-if="info?.hint?.commands?.length && info?.backend === 'cron'" class="mono dim"
+           style="font-size: 12px; margin-top: 8px; white-space: pre-wrap; word-break: break-all">{{ info.hint.commands.join('\n') }}</div>
     </div>
 
     <div class="card" v-if="supported && fieldRows.length">

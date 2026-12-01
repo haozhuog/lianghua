@@ -33,7 +33,6 @@ import traceback
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "main_body"))
 
-import numpy as np
 import pandas as pd
 
 from config import settings as cfg
@@ -73,9 +72,8 @@ def annotate(df: pd.DataFrame, adjusted: bool) -> pd.DataFrame:
 
 
 def save_atomic(df: pd.DataFrame, path: str):
-    tmp = path + ".tmp"
-    df.to_csv(tmp, index=False, encoding="utf-8-sig")
-    os.replace(tmp, path)
+    from core.atomic_io import atomic_csv
+    atomic_csv(df, path)
 
 
 def last_date_of(path: str) -> str | None:

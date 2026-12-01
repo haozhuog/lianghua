@@ -146,7 +146,7 @@ def restore_snapshot(path, code_only, log=print):
             except TypeError:
                 for m in tar.getmembers():
                     if m.name.startswith("/") or ".." in Path(m.name).parts:
-                        raise RuntimeError(f"快照含不安全路径: {m.name}")
+                        raise RuntimeError(f"快照含不安全路径: {m.name}") from None
                 tar.extractall(tmpd)
         tmpd = Path(tmpd)
         for f in sorted(tmpd.rglob("*")):

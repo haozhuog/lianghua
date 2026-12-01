@@ -14,34 +14,57 @@ from core import notifier
 from core import pattern_match as pm
 from core import buy_point as bp
 
+from core.logging_setup import echo, get_logger as _get_logger
+import math
+import threading
+
+_log = _get_logger(__name__)
+
 TICK = Decimal("0.001")      # 沪深 ETF 最小报价单位
 MIN_HIST_SAMPLES = 30        # 样本低于此数标注参考性弱
 _NAME_CACHE = None
 _NAME_CACHE_KEY = None
+_NAME_CACHE_LOCK = threading.Lock()
+
+
+def _name_cache_key(etf_dir):
+    """缓存键：目录 + 文件名集合 + 每个文件的 mtime_ns/size
+
+    只用目录 mtime 会在文件系统粒度粗/同一时间窗内新增文件时漏刷新（E-35）。
+    """
+    try:
+        files = sorted(f for f in os.listdir(etf_dir) if f.endswith(".csv"))
+    except OSError:
+        return (etf_dir, ())
+    sig = []
+    for f in files:
+        try:
+            st = os.stat(os.path.join(etf_dir, f))
+            sig.append((f, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((f, None, None))
+    return (etf_dir, tuple(sig))
 
 
 def get_etf_name(code):
-    """按 代码_名称.csv 精确拆分并缓存（目录或 mtime 变化时自动失效）。"""
+    """按 代码_名称.csv 精确拆分并缓存（文件名集合或任一文件 mtime 变化时自动失效）。"""
     global _NAME_CACHE, _NAME_CACHE_KEY
     etf_dir = cfg.ETF_DATA_DIR
-    try:
-        dir_mtime = os.stat(etf_dir).st_mtime_ns
-    except OSError:
-        dir_mtime = None
-    key = (etf_dir, dir_mtime)
-    if _NAME_CACHE is None or _NAME_CACHE_KEY != key:
-        m = {}
-        try:
-            files = [f for f in os.listdir(etf_dir) if f.endswith(".csv")]
-            files.sort(key=lambda f: os.path.getmtime(os.path.join(etf_dir, f)))
-            for f in files:
-                c, _, nm = f[:-4].partition("_")
-                m[c] = nm or c
-        except OSError:
-            pass
-        _NAME_CACHE = m
-        _NAME_CACHE_KEY = key
-    return _NAME_CACHE.get(code, code)
+    with _NAME_CACHE_LOCK:
+        key = _name_cache_key(etf_dir)
+        if _NAME_CACHE is None or _NAME_CACHE_KEY != key:
+            m = {}
+            try:
+                files = [f for f in os.listdir(etf_dir) if f.endswith(".csv")]
+                files.sort(key=lambda f: os.path.getmtime(os.path.join(etf_dir, f)))
+                for f in files:
+                    c, _, nm = f[:-4].partition("_")
+                    m[c] = nm or c
+                _NAME_CACHE = m
+                _NAME_CACHE_KEY = key
+            except OSError:
+                return (_NAME_CACHE or {}).get(code, code)
+        return _NAME_CACHE.get(code, code)
 
 
 def _esc(x):
@@ -70,8 +93,19 @@ def _fmt_dist(x, base):
     return f"{(x / base - 1) * 100:+.2f}%"
 
 
-def _fmt_odds(x):
-    return "-" if x is None else f"{x:.2f} : 1"
+ODDS_LABELS = {
+    "s1_2atr_stop_4atr_target": "策略1 · 2ATR止损/4ATR目标",
+    "s2_atr_clamped_net": "策略2 · 扣双边佣金",
+}
+
+
+def _fmt_odds(x, basis=None):
+    """E-53：两套赔率不能混着看，带口径后缀"""
+    if x is None:
+        return "-"
+    txt = f"{x:.2f} : 1"
+    label = ODDS_LABELS.get(str(basis or ""))
+    return f"{txt}（{label}）" if label else txt
 
 
 def _fmt_buy_score(x):
@@ -117,8 +151,8 @@ def enrich(r, data_dict, is_watch=False, include_kline=None):
         try:
             hist = pm.analyze_historical(df, top_k=20)
             hist_stats = hist["stats"] if hist else None
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("enrich 失败: %s", e, exc_info=True)
 
     # 买点评分：策略自带 plan 的（策略2）只看新闻/量能，不再叠加“突破点+下影线”评分
     # —— 策略2.py 注释已明示下影线在乖离反转口径下是反向信号，混进来会误导排序。
@@ -131,6 +165,9 @@ def enrich(r, data_dict, is_watch=False, include_kline=None):
         except Exception:
             buy_score, buy_detail = 0, {}
 
+    # data_processor.to_qfq 按「加法偏移 offset = hfq_last - qfq_last」转前复权，
+    # 若用乘法比率缩放，高分红 ETF 的止损/目标距离会被等比压缩失真；这里统一用加法平移。
+    offset = 0.0
     ratio = 1.0
     qfq_df = None
     if df is not None and not df.empty:
@@ -140,16 +177,24 @@ def enrich(r, data_dict, is_watch=False, include_kline=None):
                 hfq_last = float(df["收盘"].iloc[-1])
                 qfq_last = float(qfq_df["收盘"].iloc[-1])
                 rp = float(r.get("price") or 0)
-                # 策略若已给真实价（qfq 末根 == 原始收盘），不能再缩放一次；
-                # 只有策略给的是后复权价时才按 hfq->qfq 缩放
-                if hfq_last > 0 and qfq_last > 0:
-                    if rp <= 0 or abs(rp - qfq_last) <= abs(rp - hfq_last):
-                        ratio = 1.0
-                    else:
+                # E-51：策略必须声明口径（raw=裸价/前复权末根，hfq=后复权）。
+                # 只在缺失时退回旧的「谁更接近」启发式，避免低分红标的两价几乎相等时随机判。
+                basis = str(r.get("price_basis") or "").lower()
+                if basis in ("raw", "qfq"):
+                    offset = 0.0
+                elif basis == "hfq":
+                    if math.isfinite(hfq_last) and math.isfinite(qfq_last) and hfq_last > 0 and qfq_last > 0:
+                        offset = hfq_last - qfq_last
+                        ratio = qfq_last / hfq_last
+                elif math.isfinite(hfq_last) and math.isfinite(qfq_last) and hfq_last > 0 and qfq_last > 0:
+                    if rp > 0 and abs(rp - qfq_last) > abs(rp - hfq_last):
+                        offset = hfq_last - qfq_last
                         ratio = qfq_last / hfq_last
         except Exception:
             qfq_df = df
-    if not (ratio == ratio and ratio > 0):
+    if not math.isfinite(offset):
+        offset = 0.0
+    if not (math.isfinite(ratio) and ratio > 0):
         ratio = 1.0
 
     kline = ""
@@ -157,12 +202,15 @@ def enrich(r, data_dict, is_watch=False, include_kline=None):
     if need_kline and qfq_df is not None:
         try:
             kline = chart.make_kline_html(qfq_df, code, name, days=30, slim=True)
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("enrich 失败: %s", e, exc_info=True)
 
-    price = _to_tick(float(r.get("price") or 0) * ratio)
-    stop = _to_tick(float(levels.get("stop_loss") or 0) * ratio, "up")
-    target = _to_tick(float(levels.get("target") or 0) * ratio, "down")
+    rp_val = float(r.get("price") or 0)
+    raw_stop = float(levels.get("stop_loss") or 0)
+    raw_target = float(levels.get("target") or 0)
+    price = _to_tick(rp_val - offset) if rp_val > 0 else None
+    stop = _to_tick(raw_stop - offset, "up") if raw_stop > 0 else None
+    target = _to_tick(raw_target - offset, "down") if raw_target > 0 else None
 
     # 赔率：策略已给（策略2 的 levels.odds 是「扣双边佣金后」的净赔率）就优先用，
     # 只有策略没给时才退回按展示价差估算，避免把手续费抹掉后虚高。
@@ -180,13 +228,18 @@ def enrich(r, data_dict, is_watch=False, include_kline=None):
         "buy_score": buy_score, "buy_detail": buy_detail,
         "kline": kline,
         "price": price, "stop_loss": stop, "target_price": target,
+        # 展示价口径固定为前复权（与 K 线一致）；来源口径留在 price_basis 供排查
+        "price_basis": "qfq", "source_basis": r.get("price_basis") or "hfq",
+        "qfq_offset": round(offset, 6),
+        "qfq_ratio": ratio,
         "odds": odds,
+        "odds_basis": levels.get("odds_basis") or r.get("odds_basis"),
         "extra_info": r.get("extra_info", ""),
         "hist_stats": hist_stats,
     }
 
     if not is_watch:
-        # 策略2 用 gate（5 门），旧策略用 conditions（7 条）；按实际来源取总数
+        # 策略2 用 gate（6 门），旧策略用 conditions（7 条）；按实际来源取总数
         conds = r.get("gate") or r.get("conditions")
         result.update({
             "score": r.get("score", 0) or 0,
@@ -238,7 +291,7 @@ def _price_table_html(s):
         ("当前价", _fmt_price(p), "#fff"),
         ("止损价", f'{_fmt_price(s.get("stop_loss"))} {_fmt_dist(s.get("stop_loss"), p)}'.strip(), "#00e676"),
         ("抛出价", f'{_fmt_price(s.get("target_price"))} {_fmt_dist(s.get("target_price"), p)}'.strip(), "#ff4040"),
-        ("赔率", _fmt_odds(s.get("odds")), "#fff"),
+        ("赔率", _fmt_odds(s.get("odds"), s.get("odds_basis")), "#fff"),
     ]
     h = ['<table style="font-size:13px;color:#fff;background:#000;border-collapse:collapse;width:100%;">']
     for k, v, c in rows:
@@ -316,7 +369,7 @@ def build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_sc
     html = _build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_score, True)
     if len(html) > PUSH_MAX_CHARS:
         html = _build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_score, False)
-    print("[push] html=%d chars, svg=%d, limit=%d" % (len(html), html.count("<svg"), PUSH_MAX_CHARS))
+    echo("[push] html=%d chars, svg=%d, limit=%d" % (len(html), html.count("<svg"), PUSH_MAX_CHARS))
     if len(html) > PUSH_MAX_CHARS:
         # 别在标签中间硬切：退到最近一个闭合标签，再补上外层 div
         cut = html.rfind("</", 0, PUSH_MAX_CHARS)
@@ -334,7 +387,7 @@ def _print_prices(s):
     print(f"    当前 {_fmt_price(p)}"
           f"  止损 {_fmt_price(s.get('stop_loss'))} {_fmt_dist(s.get('stop_loss'), p)}"
           f"  抛出 {_fmt_price(s.get('target_price'))} {_fmt_dist(s.get('target_price'), p)}"
-          f"  赔率 {_fmt_odds(s.get('odds'))}")
+          f"  赔率 {_fmt_odds(s.get('odds'), s.get('odds_basis'))}")
 
 
 def _print_hist(hist_stats):
@@ -384,6 +437,43 @@ def print_pools(strategy_name, watch_pool, rec_pool):
         print()
 
 
+def _kline_rows(df_hfq, code, days):
+    """把后复权行情转成面板用的前复权 K 线行（E-66：从 save_push_cache 内层函数抽出）"""
+    try:
+        import pandas as pd
+        from core import data_processor as _dp
+        qfq = _dp.get_qfq_display(code, df_hfq)
+        if qfq is None or len(qfq) < 2:
+            return []
+        df = qfq.copy()
+        df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
+        df = df.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+        # pandas 3：DatetimeIndex.weekday 触发 Pandas4Warning，用 day_of_week（Monday=0）
+        df = df[df["日期"].dt.day_of_week < 5].reset_index(drop=True)
+        df["MA5"] = df["收盘"].rolling(5).mean()
+        df["MA10"] = df["收盘"].rolling(10).mean()
+        df["MA20"] = df["收盘"].rolling(20).mean()
+        out = []
+        for _, r in df.tail(days).iterrows():
+            # 每行单独取一次，避免循环闭包捕获行变量（ruff B023）
+            row = r.to_dict()
+            def _f(k, _row=row):
+                v = _row[k]
+                if pd.isna(v):
+                    return None
+                fv = float(v)
+                return fv if math.isfinite(fv) else None
+            out.append({"d": r["日期"].strftime("%Y-%m-%d"),
+                        "o": _f("开盘"), "h": _f("最高"),
+                        "l": _f("最低"), "c": _f("收盘"),
+                        "m5": _f("MA5"), "m10": _f("MA10"),
+                        "m20": _f("MA20")})
+        return out
+    except Exception as e:
+        _log.warning("_kline_rows 失败 %s: %s", code, e, exc_info=True)
+        return []
+
+
 def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
                     data_dict=None, days=30):
     """保存上次推送缓存（含K线数据），供面板"推送信息"视图读取"""
@@ -400,32 +490,7 @@ def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
         def _kline_data(code):
             if data_dict is None or code not in data_dict:
                 return []
-            try:
-                import pandas as pd
-                from core import data_processor as _dp
-                qfq = _dp.get_qfq_display(code, data_dict[code])
-                if qfq is None or len(qfq) < 2:
-                    return []
-                df = qfq.copy()
-                df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
-                df = df.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
-                df = df[df["日期"].dt.weekday < 5].reset_index(drop=True)
-                df["MA5"] = df["收盘"].rolling(5).mean()
-                df["MA10"] = df["收盘"].rolling(10).mean()
-                df["MA20"] = df["收盘"].rolling(20).mean()
-                out = []
-                for _, r in df.tail(days).iterrows():
-                    def _f(k):
-                        v = r[k]
-                        return float(v) if pd.notna(v) else None
-                    out.append({"d": r["日期"].strftime("%Y-%m-%d"),
-                                "o": _f("开盘"), "h": _f("最高"),
-                                "l": _f("最低"), "c": _f("收盘"),
-                                "m5": _f("MA5"), "m10": _f("MA10"),
-                                "m20": _f("MA20")})
-                return out
-            except Exception:
-                return []
+            return _kline_rows(data_dict[code], code, days)
 
         def _clean(s):
             out = {}
@@ -442,14 +507,14 @@ def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
                             v = {str(kk): vv for kk, vv in v.items()}
                         _json.dumps(v, ensure_ascii=False)
                         out[k] = v
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        _log.warning("_clean 失败: %s", e, exc_info=True)
                 elif isinstance(v, list):
                     try:
                         _json.dumps(v, ensure_ascii=False)
                         out[k] = v
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        _log.warning("_clean 失败: %s", e, exc_info=True)
             out["kline_data"] = _kline_data(s.get("code"))
             return out
 
@@ -461,36 +526,25 @@ def save_push_cache(strategy_name, watch_pool, rec_pool, senti, score,
             "watch": [_clean(s) for s in watch_pool],
             "rec": [_clean(s) for s in rec_pool],
         }
-        import threading as _threading
-        tmp_file = f"{cache_file}.{_os.getpid()}.{_threading.get_ident()}.tmp"
-        try:
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                _json.dump(payload, f, ensure_ascii=False, indent=2)
-            _os.replace(tmp_file, cache_file)
-        except Exception:
-            if _os.path.exists(tmp_file):
-                try:
-                    _os.remove(tmp_file)
-                except OSError:
-                    pass
-            raise
-        print("  [cache] 已存: " + cache_file)
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(cache_file, payload, indent=2)
+        echo("  [cache] 已存: " + cache_file)
         return True
     except Exception as e:
-        print("  [cache] 保存失败: " + str(e))
+        echo("  [cache] 保存失败: " + str(e), "warning")
         return False
 
 
 def push(strategy_name, watch_pool, rec_pool, market_senti, market_score):
     """推送到微信；返回 (success, msg)，供脚本判断跑批是否成功"""
-    print("推送中...")
+    echo("推送中...")
     try:
         html = build_push_html(strategy_name, watch_pool, rec_pool, market_senti, market_score)
         tag = " [盘中]" if _session_note() else ""
         title = f"{strategy_name}{tag} " + datetime.datetime.now().strftime("%m-%d %H:%M")
         success, msg = notifier.send_pushplus_html(html, title=title)
-        print("✅ 推送成功" if success else f"❌ {msg}")
+        echo("✅ 推送成功" if success else f"❌ {msg}", "info" if success else "error")
         return success, msg
     except Exception as e:
-        print(f"❌ 推送异常: {e}")
+        echo(f"❌ 推送异常: {e}", "error")
         return False, str(e)

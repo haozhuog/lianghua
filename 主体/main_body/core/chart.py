@@ -2,14 +2,21 @@
 K线图 - SVG 绘制（蜡烛 + MA5/MA10/MA20 均线 + 黑底白字）
 标注：数据最后日期、最新价格
 """
+import html as _html
+
 import pandas as pd
+
+
+def _esc(text):
+    """SVG 文本转义（代码/名称来自 CSV，可能含 & < >）"""
+    return _html.escape(str(text if text is not None else ""), quote=False)
 
 
 def make_kline_html(df, code, name, days=30, slim=False):
     df = df.copy()
     df["日期"] = pd.to_datetime(df["日期"])
     df = df.sort_values("日期").reset_index(drop=True)
-    df = df[df["日期"].dt.weekday < 5].reset_index(drop=True)
+    df = df[df["日期"].dt.day_of_week < 5].reset_index(drop=True)
 
     df["MA5"] = df["收盘"].rolling(5).mean()
     df["MA10"] = df["收盘"].rolling(10).mean()
@@ -26,10 +33,10 @@ def make_kline_html(df, code, name, days=30, slim=False):
     chart_h = H - pad_top - pad_bottom
     chart_w = W - pad_left - pad_right
 
-    price_max = max(df_plot["最高"].max(), df_plot["MA5"].max(), df_plot["MA20"].max())
-    price_min = min(df_plot["最低"].min(), df_plot["MA5"].min(), df_plot["MA20"].min())
-    price_max = price_max if pd.notna(price_max) else df_plot["最高"].max()
-    price_min = price_min if pd.notna(price_min) else df_plot["最低"].min()
+    price_max = pd.concat([df_plot["最高"], df_plot["MA5"], df_plot["MA10"], df_plot["MA20"]]).max(skipna=True)
+    price_min = pd.concat([df_plot["最低"], df_plot["MA5"], df_plot["MA10"], df_plot["MA20"]]).min(skipna=True)
+    price_max = price_max if pd.notna(price_max) else df_plot["最高"].max(skipna=True)
+    price_min = price_min if pd.notna(price_min) else df_plot["最低"].min(skipna=True)
     price_range = price_max - price_min
     if price_range <= 0:
         price_range = 1
@@ -121,8 +128,16 @@ def make_kline_html(df, code, name, days=30, slim=False):
     svg.append(f'<text x="65" y="{legend_y}" fill="#40c4ff" font-size="14" font-weight="bold" font-family="sans-serif">MA10</text>')
     svg.append(f'<text x="130" y="{legend_y}" fill="#e040fb" font-size="14" font-weight="bold" font-family="sans-serif">MA20</text>')
 
-    # 代码（右上）
-    svg.append(f'<text x="{W-15}" y="{legend_y}" fill="#ffffff" font-size="14" font-weight="bold" text-anchor="end" font-family="sans-serif">{code}</text>')
+    # 名称 + 代码（右上）：name 之前完全没用上，图里只有代码，看图分不清标的（E-63）
+    code_s = str(code or "").strip()
+    label = _esc(code_s)
+    if name:
+        nm = str(name).strip()
+        if nm and nm != code_s:
+            if len(nm) > 10:
+                nm = nm[:10] + "…"
+            label = f"{_esc(nm)} {label}" if label else _esc(nm)
+    svg.append(f'<text x="{W-15}" y="{legend_y}" fill="#ffffff" font-size="14" font-weight="bold" text-anchor="end" font-family="sans-serif">{label}</text>')
 
     # ===== 数据最后日期（左上第二行）=====
     last_date = df_plot["日期"].iloc[-1].strftime("%Y-%m-%d")

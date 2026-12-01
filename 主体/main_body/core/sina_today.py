@@ -154,9 +154,8 @@ def append_today(target=None):
             res["skip"][code] = why
             continue
         out = pd.concat([df, pd.DataFrame([new])], ignore_index=True)
-        tmp = p + ".tmp"
-        out.to_csv(tmp, index=False, encoding="utf-8-sig")
-        os.replace(tmp, p)
+        from core.atomic_io import atomic_csv
+        atomic_csv(out, p)
         res["added"].append(code)
     kinds = Counter(v.split("：")[0] for v in res["skip"].values())
     msg = f"快照补当天 {day}：补上 {len(res['added'])} 只，跳过 {len(res['skip'])} 只"

@@ -1,10 +1,20 @@
 import os
 
 from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from .. import paths, services
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+
+@router.get("/csrf")
+def csrf(request: Request):
+    """下发本次启动的 CSRF token（E-55）：前端启动时取一次，之后所有写请求带上"""
+    return JSONResponse(
+        {"csrf": getattr(request.app.state, "csrf_token", "")},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/health")
@@ -29,7 +39,7 @@ def put_settings(patch: dict = Body(...)):
     try:
         return services.apply_settings(patch)
     except (ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
 
 
 @router.post("/settings/open-folder")
@@ -37,7 +47,7 @@ def open_folder(body: dict = Body(...)):
     try:
         path = services.open_folder(str(body.get("target", "")))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     return {"ok": True, "path": path}
 
 

@@ -44,17 +44,30 @@ def _crash(exc_info, home):
             pass
 
 
-def _free_port(preferred):
+def _bind_port(preferred):
+    """绑定并**保持**监听套接字（E-59）
+
+    旧实现 _free_port 先 bind 取号再 close，随后 uvicorn 重新 bind —— 两个进程并发启动
+    会抢到同一个端口（典型 TOCTOU）。现在直接把已绑定的 socket 交给 uvicorn，
+    端口在「选号」与「真正监听」之间不会被别人拿走。
+    """
+    last = None
     for port in (preferred, 0):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", port))
-            return s.getsockname()[1]
-        except OSError:
-            continue
-        finally:
-            s.close()
-    return 0
+            s.listen(128)
+            s.setblocking(False)
+            return s
+        except (OSError, OverflowError, TypeError, ValueError) as e:
+            last = e
+            try:
+                s.close()
+            except OSError:
+                pass
+    raise RuntimeError(f"找不到可用端口: {last}")
 
 
 def _probe(port, path="/api/health", timeout=1.0):
@@ -84,7 +97,7 @@ def _open_window(url):
 
 def run_desktop(port=None, no_window=False):
     from config import app_paths, settings as cfg
-    from server.app import create_app, read_port_file, write_port_file
+    from server.app import create_app, read_port_file, remove_port_file, write_port_file
 
     home = app_paths.app_home()
 
@@ -102,27 +115,28 @@ def run_desktop(port=None, no_window=False):
 
     app = create_app()
     preferred = int(port or cfg.DEFAULT_PORT or 8765)
-    use = _free_port(preferred)
-    if use == 0:
-        raise RuntimeError("找不到可用端口")
+    sock = _bind_port(preferred)
+    use = sock.getsockname()[1]
     app.state.port = use
     config = uvicorn.Config(app, host="127.0.0.1", port=use, log_level="warning",
-                            access_log=False)
+                            access_log=False, use_colors=False)
     server = uvicorn.Server(config)
-    t = threading.Thread(target=server.run, name="uvicorn", daemon=True)
+    # 把已 bind 的 socket 交给 uvicorn，杜绝「选号→再 bind」之间被抢
+    t = threading.Thread(target=server.run, kwargs={"sockets": [sock]},
+                         name="uvicorn", daemon=True)
     t.start()
-    deadline = time.time() + 10
-    while not server.started and t.is_alive() and time.time() < deadline:
-        time.sleep(0.05)
-    if not server.started:
-        server.should_exit = True
-        t.join(timeout=2)
-        raise RuntimeError(f"服务启动失败（端口 {use}）")
-    write_port_file(use)
-    url = f"http://127.0.0.1:{use}/"
-    print(f"量化面板 已启动: {url}  (home={home})")
-
+    wrote_port = False
     try:
+        deadline = time.time() + 10
+        while not server.started and t.is_alive() and time.time() < deadline:
+            time.sleep(0.05)
+        if not server.started:
+            raise RuntimeError(f"服务启动失败（端口 {use}）")
+        write_port_file(use)
+        wrote_port = True
+        url = f"http://127.0.0.1:{use}/"
+        print(f"量化面板 已启动: {url}  (home={home})")
+
         if no_window:
             try:
                 while t.is_alive():
@@ -142,6 +156,12 @@ def run_desktop(port=None, no_window=False):
     finally:
         server.should_exit = True
         t.join(timeout=3)
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if wrote_port:
+            remove_port_file()
 
 
 def main(argv=None):

@@ -44,11 +44,25 @@ def test_parse_query_zh_and_en():
     assert f2["Next Run Time"].endswith("PM") and f2["Status"] == "Ready"
 
 
-def test_query_on_non_windows_returns_defaults(monkeypatch):
-    monkeypatch.setattr(scheduler.sys, "platform", "linux")
+def test_query_on_unsupported_platform_returns_defaults(monkeypatch):
+    # E-60：Linux/macOS 现在走 cron，只有未知平台才是不支持
+    monkeypatch.setattr(scheduler.sys, "platform", "plan9")
     q = scheduler.query()
     assert q["supported"] is False and q["registered"] is False
     assert q["name"] == "QuantPanel-Daily" and "daily_time" in q
+    assert q["backend"] is None
+
+
+def test_cron_backend_line_and_hint(monkeypatch):
+    # E-60：非 Windows 给出 crontab 一行 + 安装命令，/RL LIMITED 在 schtasks 参数里
+    monkeypatch.setattr(scheduler.sys, "platform", "linux")
+    assert scheduler.backend() == "cron" and scheduler.supported() is True
+    line = scheduler.cron_line("15:45")
+    assert line.startswith("45 15 * * 1-5 ") and "--job daily" in line
+    hint = scheduler.install_hint("15:45")
+    assert hint["backend"] == "cron" and hint["commands"]
+    args = scheduler.build_create_args("15:45")
+    assert "/RL" in args and args[args.index("/RL") + 1] == "LIMITED"
 
 
 def test_scheduler_api_on_linux(client, monkeypatch):

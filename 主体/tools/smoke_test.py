@@ -11,7 +11,7 @@ Smoke test（P1-3）
 检查项
   A. 全项目能编译
   B. 关键模块能导入（含 tkinter 环境）
-  C. 策略2 五门判定口径（用构造数据）
+  C. 策略2 门控口径（用构造数据）
   D. make_plan 边界（止损夹取 3~6%、目标不超 +8%、赔率>0）
   E. 复权口径（加法：收盘 − 原始收盘 = 累计分红，单调不减）
   F. 持仓离场判定（四种情形各一）
@@ -40,8 +40,10 @@ def ok(name, detail=""):
 
 
 def bad(name, err):
-    FAIL.append((name, err))
-    print("  [FAIL] %s\n         %s" % (name, str(err)[:300]))
+    # E-65：异常对象 str() 常为空（如 StopIteration），必须带上类型与 repr，否则失败项只显示空白
+    text = "%s: %r" % (type(err).__name__, err) if isinstance(err, BaseException) else str(err)
+    FAIL.append((name, text))
+    print("  [FAIL] %s\n         %s" % (name, text[:300]))
 
 
 def skip(name, why):
@@ -51,6 +53,10 @@ def skip(name, why):
 
 def section(t):
     print("\n== %s ==" % t)
+
+
+class _Skip(Exception):
+    """环境不满足（缺数据目录等）：记为 SKIP 而不是 FAIL"""
 
 
 # ---------- A. 编译 ----------
@@ -91,12 +97,18 @@ try:
 except Exception as e:
     skip("import tkinter", "无图形环境: %s" % str(e)[:60])
 
-# ---------- C. 策略2 五门 ----------
-section("C. 策略2 五门判定")
+# ---------- C. 策略2 六门 ----------
+section("C. 策略2 六门判定")
 try:
     from core import strategy2 as s2
-    assert len(s2.GATE_NAMES) == 5, "五门数量应为 5，实际 %d" % len(s2.GATE_NAMES)
-    ok("GATE_NAMES 为 5 门", str(s2.GATE_NAMES))
+    assert len(s2.GATE_NAMES) == 6, "门控数量应为 6（2026-12 增加「赔率够」），实际 %d" % len(s2.GATE_NAMES)
+    ok("GATE_NAMES 为 6 门", str(s2.GATE_NAMES))
+    # E-50：没有空间的计划必须被拒（目标 +0.5% < MIN_TARGET_PCT；+2% 低赔率也需受 MIN_ODDS 约束）
+    assert s2.make_plan(1.0, 0.02, 1.005, 3000) is None, "目标过近的计划未拒绝"
+    p_low_odds = s2.make_plan(1.0, 0.06, 1.02, 3000)
+    assert p_low_odds is not None and not p_low_odds["ok_odds"], "低赔率门槛未识别"
+    p_far = s2.make_plan(1.0, 0.03, 1.10, 3000)
+    assert p_far and p_far["odds"] >= s2.MIN_ODDS and p_far["ok_odds"], "赔率门槛未生效"
     # 参数夹取范围
     assert 0 < s2.STOP_MIN_PCT < s2.STOP_MAX_PCT <= 10, "止损夹取区间异常"
     ok("止损夹取 %s%%~%s%%" % (s2.STOP_MIN_PCT, s2.STOP_MAX_PCT))
@@ -118,7 +130,10 @@ try:
     ]
     for name, price, atr, ma20 in cases:
         p = s2.make_plan(price, atr, ma20, 3000)
-        if p is None or p.get("shares", 0) < 100:
+        if p is None:
+            skip("make_plan %s" % name, "目标空间 < %.1f%% 或无 MA20 空间，按新门槛拒绝" % s2.MIN_TARGET_PCT)
+            continue
+        if p.get("shares", 0) < 100:
             skip("make_plan %s" % name, "资金不足 1 手")
             continue
         stop_pct = p["stop_pct"]
@@ -140,7 +155,9 @@ try:
     from core import data_processor as dp
     data = dp.load_all_clean()
     ok("加载本地 %d 只" % len(data))
-    checked = 0
+    if not data:
+        skip("offset 单调性", "无本地数据（先跑一次 main）")
+        checked = 0
     viol = []
     for code, df in list(data.items())[:60]:
         if "原始收盘" not in df.columns:
@@ -169,6 +186,9 @@ try:
     from core import data_processor as dp
     import pandas as pd
     data = dp.load_all_clean()
+    if not data:
+        # E-65：没有本地数据时这里是 StopIteration（空消息），应显式 SKIP 而不是 FAIL
+        raise _Skip("无本地数据（先跑一次 main 抓数据）")
     code = "560860" if "560860" in data else next(iter(data))
     df = data[code]
     dates = [str(x)[:10] for x in df["日期"]]
@@ -236,6 +256,8 @@ try:
     finally:
         import shutil
         shutil.rmtree(_tmp, ignore_errors=True)
+except _Skip as e:
+    skip("持仓离场判定", str(e))
 except Exception as e:
     bad("持仓离场判定", e)
     if VERBOSE:
@@ -283,7 +305,6 @@ except Exception as e:
 # ---------- I. token 不外露 ----------
 section("I. token 明文检查")
 try:
-    import re
     from config import settings as cfg
     tok = getattr(cfg, "PUSHPLUS_TOKEN", None)
     assert tok == "" or tok is None, "settings.py 里仍有 token 明文"

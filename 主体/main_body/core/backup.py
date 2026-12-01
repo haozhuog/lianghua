@@ -19,6 +19,10 @@ from pathlib import Path, PurePosixPath
 
 from config import settings as cfg
 
+from core.logging_setup import get_logger as _get_logger
+
+_log = _get_logger(__name__)
+
 SKIP_DIRS = {"venv", "归档", ".backup", "backup", "安装包", "备份",
              "__pycache__", ".git", ".mypy_cache", ".idea",
              # 桌面版 / 前端构建产物
@@ -114,18 +118,23 @@ def fmt_size(n):
 
 
 def _load_index():
+    p = index_file()
+    if not p.exists():
+        return {}
     try:
-        return json.loads(index_file().read_text(encoding="utf-8"))
-    except Exception:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception as e:
+        _log.warning("_load_index 失败 %s: %s", p, e, exc_info=True)
         return {}
 
 
 def _save_index(idx):
     try:
-        backup_dir().mkdir(parents=True, exist_ok=True)
-        index_file().write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
-    except Exception:
-        pass
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(str(index_file()), idx, indent=1)
+    except Exception as e:
+        _log.warning("_save_index 失败: %s", e, exc_info=True)
 
 
 def list_snapshots():

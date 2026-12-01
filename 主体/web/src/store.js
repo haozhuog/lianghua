@@ -62,7 +62,7 @@ export const useApp = defineStore('app', {
       this.current = { id, state: 'running', job: '', label: '', progress: { i: 0, n: 0, code: '' } }
       this._es = connectEvents(id, {
         onEvent: (ev) => this._onEvent(ev),
-        onEnd: () => this._onEnd(),
+        onEnd: (payload) => this._onEnd(payload),
         onError: (_e, meta) => this._onSseError(id, meta),
       })
     },
@@ -121,12 +121,24 @@ export const useApp = defineStore('app', {
         this.watchTick++
       }
     },
-    _onEnd() {
+    _onEnd(payload) {
       if (this._es) {
         this._es.close()
         this._es = null
       }
-      if (this.current && ACTIVE.includes(this.current.state)) this.current.state = 'done'
+      if (!this.current) return
+      // end 事件带真实终态：正常/报错/取消都可能是流结束的原因，不能一律当成 done（E-39）
+      const state = payload && payload.state
+      if (state && TERMINAL.includes(state)) {
+        this.current = {
+          ...this.current,
+          state,
+          error: payload.error || this.current.error || null,
+          returncode: payload.returncode ?? this.current.returncode,
+        }
+      } else if (ACTIVE.includes(this.current.state)) {
+        this.current.state = 'done'
+      }
     },
     detach() {
       if (this._es) {

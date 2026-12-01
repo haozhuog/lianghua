@@ -478,7 +478,7 @@ def test_pair_backtest_reserves_fee_and_deducts_entry_fee(tmp_path):
     pair_file = tmp_path / "pairs.txt"
     pair_file.write_text("510300,510500,测试\n", encoding="utf-8")
 
-    bt_path = os.path.abspath("tools/配对回测.py")
+    bt_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "配对回测.py")
     script = (
         "import sys\n"
         f"sys.argv = ['配对回测.py', {str(pair_file)!r}]\n"

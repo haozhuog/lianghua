@@ -34,3 +34,4 @@ uvicorn[standard]==0.55.0
 pywebview==6.2.1
 # ---- 打包（仅构建机需要）----
 pyinstaller>=6.10
+

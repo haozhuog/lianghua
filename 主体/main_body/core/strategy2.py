@@ -10,7 +10,7 @@
   保本 = 收盘 ≥ 买入价 + 0.6 ATR 后，止损上移到 买入价 + 双边佣金/份数
   止盈 = min(MA20, 买入价 + 2 × ATR, 买入价 × 1.08)，即最多赚 8%
   时间止损 = 最长持有 10 个交易日；次日开盘 ≥ 目标价 放弃买入
-赔率 = 扣费后满仓盈利金额 / 扣费后满仓亏损金额（只显示和排序，不做门槛）
+赔率 = 扣费后满仓盈利金额 / 扣费后满仓亏损金额（≥ MIN_ODDS = 0.8 才通过「赔率够」门控）
 回测 2011-2026（92 只，碰 MA20 卖）：逐笔胜率约 58%，盈亏比约 1.26
 ⚠ 该回测是"旧目标 MA20 + 未修复复权"口径跑的，改了止损/目标后必须重跑才能引用
 """
@@ -38,9 +38,17 @@ MIN_FEE = 5.0           # 单边最低 5 元（不免五）
 # 分析面板、策略2 独立入口、tools/forward_log 都引用它，别再各写一份。
 EXCLUDE_CODES = {"511010", "511660", "511880", "511990", "511260"}
 TICK = 0.001
+# E-50：最小赔率门槛。目标只有 MA20 上方一点点时（如 +0.5%），
+# 扣完双边万1、最低 5 元的佣金后 win≈0、odds→0，旧实现照样出「推荐」。
+# 0.8 对应「赚 1 块最多冒 1.25 块风险」，与回测里 58% 胜率下的盈亏比要求匹配。
+# E-53：策略2 的赔率口径（1×ATR 止损并 3~6% 夹取 / min(MA20, 2×ATR, +8%) 目标，扣双边佣金）
+ODDS_BASIS = "s2_atr_clamped_net"
 
-GATE_NAMES = ["乖离率<0", f"分位≤{GATE_PCT}%", f"乖离收敛≥-{SHRINK_TOL}", "MA20在上方", "满仓够1手"]
-LAST_STATS = {}
+MIN_ODDS = 0.8
+MIN_TARGET_PCT = 1.5    # 目标涨幅下限（%）：低于此视为「没有空间」
+
+GATE_NAMES = ["乖离率<0", f"分位≤{GATE_PCT}%", f"乖离收敛≥-{SHRINK_TOL}", "MA20在上方",
+              "赔率够", "满仓够1手"]
 
 
 def fee(amount):
@@ -52,35 +60,66 @@ def get_capital():
     return float(getattr(cfg, "CAPITAL", 3000))
 
 
-def make_plan(price, atr, ma20, capital=None):
-    """按 price 买入、总资产满仓的卖点计划；MA20 不在上方或 ATR 无效返回 None"""
-    if capital is None:
-        capital = get_capital()
+def breakeven_price(price, shares, fee_fn=None):
+    """扣双边佣金后的保本价（向上取到最小报价单位）"""
+    fee_fn = fee_fn or fee
+    if shares <= 0 or price <= 0:
+        return round(price, 3)
+    amt = price * shares
+    return math.ceil((price + (fee_fn(amt) + fee_fn(amt)) / shares) / TICK - 1e-9) * TICK
+
+
+def plan_levels(price, atr, ma20, stop_atr=None, be_atr=None):
+    """止损/目标/保本触发价。make_plan 与回测共用，保证同一根 K 线完全一致。
+
+    stop_atr / be_atr 传 None 时用本模块常量；回测扫描参数时才显式覆盖。
+    """
     if not (price > 0 and atr > 0 and ma20 > price):
         return None
-    sh = int(capital // (price * 100)) * 100
-    while sh >= 100 and (price * sh + fee(price * sh)) > capital + 1e-9:
-        sh -= 100
-    if sh < 100:
-        return {"shares": 0}
-    stop_dist = min(max(STOP_ATR * atr, price * STOP_MIN_PCT / 100.0),
+    stop_atr = STOP_ATR if stop_atr is None else float(stop_atr)
+    be_atr = BE_ATR if be_atr is None else float(be_atr)
+    stop_dist = min(max(stop_atr * atr, price * STOP_MIN_PCT / 100.0),
                     price * STOP_MAX_PCT / 100.0)
     stop = round(price - stop_dist, 3)
     target = round(min(ma20, price + TARGET_ATR * atr,
                        price * (1 + TARGET_MAX_PCT / 100.0)), 3)
     if target <= price or target <= round(price, 3):
         return None
+    if (target - price) / price * 100.0 < MIN_TARGET_PCT - 1e-9:
+        return None
+    return {
+        "stop": stop, "target": target, "stop_dist": stop_dist,
+        "be_trigger": round(price + be_atr * atr, 3),
+    }
+
+
+def make_plan(price, atr, ma20, capital=None):
+    """按 price 买入、总资产满仓的卖点计划；MA20 不在上方或 ATR 无效返回 None"""
+    if capital is None:
+        capital = get_capital()
+    levels = plan_levels(price, atr, ma20)
+    if levels is None:
+        return None
+    sh = int(capital // (price * 100)) * 100
+    while sh >= 100 and (price * sh + fee(price * sh)) > capital + 1e-9:
+        sh -= 100
+    if sh < 100:
+        return {"shares": 0}
+    stop = levels["stop"]
+    target = levels["target"]
     amt = price * sh
     bf = fee(amt)
     win = (target - price) * sh - bf - fee(target * sh)
     loss = (price - stop) * sh + bf + fee(stop * sh)
-    be_price = math.ceil((price + (bf + fee(price * sh)) / sh) / TICK - 1e-9) * TICK
+    odds = win / loss if loss > 0 else 0.0
     return {
         "shares": sh, "amount": amt, "entry": round(price, 3),
         "stop": stop, "target": target,
         "stop_pct": (price - stop) / price * 100, "target_pct": (target - price) / price * 100,
-        "win": win, "loss": loss, "odds": win / loss if loss > 0 else 0.0,
-        "be_trigger": round(price + BE_ATR * atr, 3), "be_price": round(be_price, 3),
+        "win": win, "loss": loss, "odds": odds,
+        "ok_odds": bool(odds >= MIN_ODDS),
+        "be_trigger": levels["be_trigger"],
+        "be_price": round(breakeven_price(price, sh), 3),
         "abandon_open": target, "time_stop_days": TIME_STOP_DAYS,
     }
 
@@ -130,8 +169,17 @@ def check_market_ok(df300):
     return row["收盘"] >= row["MA20"] * 0.95
 
 
-def format_stats():
-    s = LAST_STATS
+def build_stats(results, capital):
+    """门控统计（E-67：原来放模块级 LAST_STATS，多线程读到半份数据）"""
+    return {
+        "capital": capital, "total": len(results),
+        "passed": sum(r["passed"] for r in results),
+        "conds": {k: sum(r["gate"][k] for r in results) for k in GATE_NAMES},
+    }
+
+
+def format_stats(st=None):
+    s = st
     if not s:
         return ""
     lines = [f"总资产 {s['capital']:.0f} 元（满仓一只）",
@@ -180,9 +228,11 @@ def analyze_all(data_dict, gate=None):
         ma20 = (float(row["MA20"]) - offset) if pd.notna(row["MA20"]) else 0.0
         plan = make_plan(raw, atr, ma20, capital)
         ok_plan = plan is not None and plan["shares"] >= 100
+        ok_odds = bool(plan is not None and plan.get("ok_odds"))
 
-        g = dict(zip(GATE_NAMES, [bool(dev_now < 0), bool(pct <= GATE_PCT), bool(dev_now - dev_prev > -SHRINK_TOL),
-                                  plan is not None, ok_plan]))
+        g = dict(zip(GATE_NAMES, [bool(dev_now < 0), bool(pct <= GATE_PCT),
+                                  bool(dev_now - dev_prev > -SHRINK_TOL),
+                                  plan is not None, ok_odds, ok_plan]))
         passed = all(g.values())
         odds = plan["odds"] if ok_plan else 0.0
 
@@ -196,23 +246,29 @@ def analyze_all(data_dict, gate=None):
         results.append({
             "code": code, "score": score, "satisfied": sum(g.values()),
             "level": level, "pos": 100, "price": raw,
-            "passed": passed, "gate": g, "odds_net": odds, "plan": plan if ok_plan else None,
+            # E-51：显式声明价格口径，report 不再用「谁更接近」猜复权方式
+            "price_basis": "raw",
+            "passed": passed, "gate": g,
+            # E-53：赔率口径随结果一起给出，展示层据此标注，混合排序不再误导
+            "odds_s2": odds, "odds_net": odds, "odds_basis": ODDS_BASIS,
+            "plan": plan if ok_plan else None,
             "levels": {
                 "stop_loss": plan["stop"] if ok_plan else 0.0,
                 "target": plan["target"] if ok_plan else 0.0,
                 "odds": odds,
+                "odds_basis": ODDS_BASIS,
                 "risk_level": risk,
             },
             "extra_info": f"{info}｜乖离{dev_now:.2f}% 分位{pct:.0f}% 收缩{shrink:+.2f}%".lstrip("｜"),
         })
 
-    LAST_STATS.clear()
-    LAST_STATS.update({
-        "capital": capital, "total": len(results),
-        "passed": sum(r["passed"] for r in results),
-        "conds": {k: sum(r["gate"][k] for r in results) for k in GATE_NAMES},
-    })
     if gate:
         results = [r for r in results if r["passed"]]
-    results.sort(key=lambda r: (r["passed"], r["odds_net"]), reverse=True)
+    results.sort(key=lambda r: (r["passed"], r["odds_s2"]), reverse=True)
+    # stats 随返回值携带（调用方需要时用 last_stats(...)，不再读模块全局）
     return results, market_senti, market_score
+
+
+def last_stats(results=None, capital=None):
+    """按给定结果重新算统计；results=None 时返回空统计（兼容旧调用方）"""
+    return build_stats(results or [], capital if capital is not None else get_capital())

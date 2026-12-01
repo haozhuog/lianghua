@@ -39,8 +39,9 @@ import numpy as np
 import pandas as pd
 
 from config import settings as cfg
+from core import strategy2 as s2
 
-TICK = 0.001
+TICK = s2.TICK
 TRADING_DAYS = 252
 REQUIRED = ["日期", "开盘", "最高", "最低", "收盘", "成交量"]
 
@@ -56,11 +57,26 @@ class Params:
 
     gate_pct: float = 5.0               # 乖离率分位上限
     dev_window: int = 250               # 分位窗口
-    stop_atr: float = 1.5               # 止损 = 买入价 - stop_atr * ATR
-    be_atr: float = 1.0                 # 浮盈达 be_atr * ATR 后保本
-    time_stop_days: int = 10            # 最长持有交易日
+    # 止损/保本/时间止损/容差/赔率默认跟随策略2 常量（同一口径）；只有做参数扫描时才显式覆盖
+    stop_atr: float | None = None        # None = strategy2.STOP_ATR
+    be_atr: float | None = None          # None = strategy2.BE_ATR
+    time_stop_days: int | None = None    # None = strategy2.TIME_STOP_DAYS
+    shrink_tol: float | None = None      # None = strategy2.SHRINK_TOL
+    min_odds: float | None = None        # None = strategy2.MIN_ODDS
     target_mode: str = "fixed"          # fixed=入场锁定MA20 | trailing=每日MA20
     min_bars: int = 260                 # 至少多少根K线才参与
+
+    def __post_init__(self):
+        if self.stop_atr is None:
+            self.stop_atr = s2.STOP_ATR
+        if self.be_atr is None:
+            self.be_atr = s2.BE_ATR
+        if self.time_stop_days is None:
+            self.time_stop_days = s2.TIME_STOP_DAYS
+        if self.shrink_tol is None:
+            self.shrink_tol = s2.SHRINK_TOL
+        if self.min_odds is None:
+            self.min_odds = s2.MIN_ODDS
 
     start: str | None = None
     end: str | None = None
@@ -216,32 +232,65 @@ def build_signals(panel: Panel, p: Params) -> pd.DataFrame:
         cond = (
             (dev < 0)
             & (pct <= p.gate_pct)
-            & (dev > dev.shift(1))
+            & (dev - dev.shift(1) > -p.shrink_tol)
             & (ma20 > df["收盘"])          # MA20 在现价上方（有回归空间）
             & (atr > 0)
             & ma20.notna()
             & pct.notna()
         )
-        # 至少经历过 min_bars 根K线
-        cond.iloc[:p.min_bars] = False
+        # 至少经历过 min_bars 根K线（第 min_bars 根索引为 min_bars - 1）
+        if p.min_bars > 1:
+            cond.iloc[:p.min_bars - 1] = False
 
         sel = cond[cond].index
         if len(sel) == 0:
             continue
 
-        stop_dist = p.stop_atr * atr.loc[sel]
-        odds_ref = (ma20.loc[sel] - df["收盘"].loc[sel]) / stop_dist.replace(0, np.nan)
+        # 卖点与 strategy2.make_plan 同一口径（stop 夹在 3%~6%、目标封顶 8%、赔率≥min_odds）
+        levels = []
+        for d_ in sel:
+            px_v = float(df["收盘"][d_])
+            lv = s2.plan_levels(px_v, float(atr[d_]), float(ma20[d_]),
+                                stop_atr=p.stop_atr, be_atr=p.be_atr)
+            if lv is not None and p.min_odds > 0:
+                sh = int(p.capital // (px_v * 100)) * 100
+                while sh >= 100 and (px_v * sh + _fee(px_v * sh, p)) > p.capital + 1e-9:
+                    sh -= 100
+                if sh >= 100:
+                    bf = _fee(px_v * sh, p)
+                    win = (lv["target"] - px_v) * sh - bf - _fee(lv["target"] * sh, p)
+                    loss = (px_v - lv["stop"]) * sh + bf + _fee(lv["stop"] * sh, p)
+                    odds_v = win / loss if loss > 0 else 0.0
+                else:
+                    loss_d = px_v - lv["stop"]
+                    odds_v = (lv["target"] - px_v) / loss_d if loss_d > 0 else 0.0
+                if odds_v < p.min_odds:
+                    lv = None
+            levels.append(lv)
+        keep = [i for i, lv in enumerate(levels) if lv is not None]
+        if not keep:
+            continue
+        sel = sel[keep]
+        levels = [levels[i] for i in keep]
+
+        stop_dist = np.array([lv["stop_dist"] for lv in levels], dtype=float)
+        odds_ref = (ma20.loc[sel].to_numpy() - df["收盘"].loc[sel].to_numpy()) / np.where(
+            stop_dist > 0, stop_dist, np.nan)
         rows.append(pd.DataFrame({
             "date": sel, "code": code,
             "ma20": ma20.loc[sel].values,
             "atr": atr.loc[sel].values,
             "dev": dev.loc[sel].values,
             "pct": pct.loc[sel].values,
-            "odds_ref": odds_ref.values,
+            "odds_ref": odds_ref,
+            "stop": [lv["stop"] for lv in levels],
+            "target": [lv["target"] for lv in levels],
+            "be_trigger": [lv["be_trigger"] for lv in levels],
         }))
 
     if not rows:
-        return pd.DataFrame(columns=["date", "code", "ma20", "atr", "dev", "pct", "odds_ref"])
+        return pd.DataFrame(columns=["date", "code", "ma20", "atr", "dev", "pct", "odds_ref",
+                                     "stop", "target", "be_trigger"])
     sig = pd.concat(rows, ignore_index=True)
     return sig.sort_values(["date", "odds_ref"], ascending=[True, False]).reset_index(drop=True)
 
@@ -269,8 +318,122 @@ def _round_tick(x: float) -> float:
     return math.ceil(x / TICK - 1e-9) * TICK
 
 
+def _px(mat, code, d):
+    """取某日某代码的价格；缺失/停牌返回 NaN"""
+    try:
+        v = mat.at[d, code]
+    except KeyError:
+        return np.nan
+    return float(v) if pd.notna(v) else np.nan
+
+
+def _open_position(pending, d, px, shares, buy_fee, p):
+    """按买前锁定的计划建仓（E-32：stop/target/be 与 make_plan 完全同源）"""
+    return Position(
+        code=pending["code"], entry_date=d, entry_price=px, shares=shares,
+        atr0=pending["atr"], stop=pending["stop"], target=pending["target"],
+        be_trigger=pending["be_trigger"],
+        be_price=round(s2.breakeven_price(px, shares, lambda a: _fee(a, p)), 3),
+        buy_fee=buy_fee,
+    )
+
+
+def _try_enter(pending, d, mats, cash, p, slip):
+    """开盘挂单成交：返回 (Position|None, cash, 用掉多少现金)
+
+    放弃规则（E-33）：次日开盘 >= 目标价本该放弃买入；回测在这里是唯一执行点，
+    持仓台账/前向验证改为「标记放弃 + 告警」，三处口径一致。
+    """
+    open_m, high_m, low_m = mats[0], mats[1], mats[2]
+    code = pending["code"]
+    o = _px(open_m, code, d)
+    hi = _px(high_m, code, d)
+    lo = _px(low_m, code, d)
+    valid_bar = not (np.isnan(o) or np.isnan(hi) or np.isnan(lo)) and o > 0
+    # 停牌：开盘无价或一字板（高=低=开）视为买不进
+    if not valid_bar or (hi == lo == o):
+        return None, cash, 0.0
+    if not (o < pending["target"]):
+        return None, cash, 0.0           # 次日开盘已达到目标 → 放弃买入
+
+    px = o * (1 + slip)
+    shares = int(cash // (px * 100)) * 100
+    while shares >= 100 and (px * shares + _fee(px * shares, p)) > cash + 1e-9:
+        shares -= 100
+    if shares < 100:
+        return None, cash, 0.0
+    amt = px * shares
+    fee = _fee(amt, p)
+    if amt + fee > cash + 1e-9:
+        return None, cash, 0.0
+    pos = _open_position(pending, d, px, shares, fee, p)
+    return pos, cash - amt - fee, amt + fee
+
+
+def _apply_exit_rules(pos, d, mats, p, slip, ma20_prev_by_code):
+    """持仓离场判定 + 保本/移动止盈上移（返回 (exit_px, reason) 或 (None, ""))"""
+    open_m, high_m, low_m, close_m = mats
+    code = pos.code
+    o = _px(open_m, code, d)
+    hi = _px(high_m, code, d)
+    lo = _px(low_m, code, d)
+    c = _px(close_m, code, d)
+
+    # 保本上移：用「上一交易日收盘」判定，避免当日收盘前偷看；且仅在保本价低于目标价时启用
+    if (not pos.be_moved and not np.isnan(pos.last_close)
+            and pos.last_close >= pos.be_trigger and pos.be_price < pos.target):
+        pos.stop = max(pos.stop, pos.be_price)
+        pos.be_moved = True
+    # 移动止盈：目标价随上一交易日 MA20 上移，避免当日收盘价未来函数
+    if p.target_mode == "trailing":
+        s_ma20 = ma20_prev_by_code.get(code)
+        m20 = s_ma20.get(d, np.nan) if s_ma20 is not None else np.nan
+        if pd.notna(m20) and float(m20) > pos.target:
+            pos.target = float(m20)
+
+    exit_px, reason = None, ""
+    # 止损：跳空低开按开盘价，否则按止损价
+    if not np.isnan(o) and o <= pos.stop:
+        exit_px, reason = o * (1 - slip), "stop_gap"
+    elif not np.isnan(lo) and lo <= pos.stop:
+        exit_px, reason = pos.stop * (1 - slip), "stop"
+    # 止盈：触及目标价按目标价成交
+    elif not np.isnan(hi) and hi >= pos.target:
+        exit_px, reason = pos.target * (1 - slip), "target"
+    # 时间止损：收盘价
+    elif pos.bars_held >= p.time_stop_days and not np.isnan(c):
+        exit_px, reason = c * (1 - slip), "time"
+    return exit_px, reason
+
+
+def _pending_from_signal(row, d, close_m, p):
+    """今日信号 → 明日挂单（E-32：stop/target/be 走 strategy2.plan_levels 同一口径）"""
+    if "stop" in row.index and pd.notna(row.get("stop")):
+        return {"target": float(row["target"]), "stop": float(row["stop"]),
+                "be_trigger": float(row["be_trigger"])}
+    # 兼容外部手工构造的信号表（只有 ma20/atr）：按同一口径补卖点
+    ref_px = _px(close_m, row["code"], d)
+    if not (ref_px > 0):
+        ref_px = float(row["ma20"])
+    lv = s2.plan_levels(ref_px, float(row["atr"]), float(row["ma20"]),
+                        stop_atr=p.stop_atr, be_atr=p.be_atr)
+    if lv is None:
+        target = float(row["ma20"])
+        # 卖点不可算（target<=price）时沿用旧口径，保证回测仍可跑
+        stop_dist = p.stop_atr * float(row["atr"])
+        lv = {"stop": round(ref_px - stop_dist, 3),
+              "be_trigger": ref_px + p.be_atr * float(row["atr"])}
+    else:
+        target = float(lv["target"])
+    return {"target": target, "stop": lv["stop"], "be_trigger": lv["be_trigger"]}
+
+
 def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> dict:
-    """逐日组合回测，返回 {trades, equity, metrics, params}"""
+    """逐日组合回测，返回 {trades, equity, metrics, params}
+
+    E-66：原 272 行单体循环拆成 _try_enter/_apply_exit_rules/_pending_from_signal，
+    撮合顺序与成交价口径保持不变（挂单 → 离场 → 收盘估值 → 新信号）。
+    """
     dates = panel.dates
     if p.start:
         dates = dates[dates >= pd.Timestamp(p.start)]
@@ -292,85 +455,25 @@ def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> di
     slip = p.slippage_bps / 10000.0
 
     open_m, high_m, low_m, close_m = panel.open, panel.high, panel.low, panel.close
+    mats = (open_m, high_m, low_m, close_m)
     # 移动止盈用「前一个有效交易日收盘的 MA20」，避免用当日收盘偷看未来（并跳过联合日历停牌 NaN）
     ma20_prev_by_code = {
         c: close_m[c].dropna().rolling(20).mean().shift(1)
         for c in panel.codes
     } if p.target_mode == "trailing" else {}
 
-    def _px(mat, code, d):
-        try:
-            v = mat.at[d, code]
-        except KeyError:
-            return np.nan
-        return float(v) if pd.notna(v) else np.nan
-
-    for i, d in enumerate(dates):
+    for d in dates:
         # ---------- 1. 先执行挂单（昨收信号 → 今开盘买入）----------
         if pending is not None and pos is None:
-            code = pending["code"]
-            o = _px(open_m, code, d)
-            hi = _px(high_m, code, d)
-            lo = _px(low_m, code, d)
-            valid_bar = not (np.isnan(o) or np.isnan(hi) or np.isnan(lo)) and o > 0
-            # 停牌：开盘无价或一字板（高=低=开）视为买不进
-            if valid_bar and not (hi == lo == o):
-                if o < pending["target"]:          # 次日开盘已达到目标 → 放弃买入
-                    px = o * (1 + slip)
-                    shares = int(cash // (px * 100)) * 100
-                    while shares >= 100 and (px * shares + _fee(px * shares, p)) > cash + 1e-9:
-                        shares -= 100
-                    if shares >= 100:
-                        amt = px * shares
-                        fee = _fee(amt, p)
-                        if amt + fee <= cash + 1e-9:
-                            buy_fee = fee
-                            atr0 = pending["atr"]
-                            stop = px - p.stop_atr * atr0
-                            be_price = _round_tick(
-                                px + (buy_fee + _fee(px * shares, p)) / shares)
-                            pos = Position(
-                                code=code, entry_date=d, entry_price=px, shares=shares,
-                                atr0=atr0, stop=stop, target=pending["target"],
-                                be_trigger=px + p.be_atr * atr0, be_price=be_price,
-                                buy_fee=buy_fee,
-                            )
-                            cash -= amt + fee
+            pos, cash, _spent = _try_enter(pending, d, mats, cash, p, slip)
             pending = None
 
         # ---------- 2. 持仓离场判定 ----------
         if pos is not None:
-            code = pos.code
-            o, hi, lo, c = (_px(m, code, d) for m in (open_m, high_m, low_m, close_m))
             pos.bars_held += 1
-
-            # 保本上移：用「上一交易日收盘」判定，避免当日收盘前偷看
-            if (not pos.be_moved and not np.isnan(pos.last_close)
-                    and pos.last_close >= pos.be_trigger):
-                pos.stop = max(pos.stop, pos.be_price)
-                pos.be_moved = True
-            # 移动止盈：目标价随上一交易日 MA20 上移，避免当日收盘价未来函数
-            if p.target_mode == "trailing":
-                s_ma20 = ma20_prev_by_code.get(code)
-                m20 = s_ma20.get(d, np.nan) if s_ma20 is not None else np.nan
-                if pd.notna(m20) and float(m20) > pos.target:
-                    pos.target = float(m20)
-
-            exit_px, reason = None, ""
-            # 止损：跳空低开按开盘价，否则按止损价
-            if not np.isnan(o) and o <= pos.stop:
-                exit_px, reason = o * (1 - slip), "stop_gap"
-            elif not np.isnan(lo) and lo <= pos.stop:
-                exit_px, reason = pos.stop * (1 - slip), "stop"
-            # 止盈：触及目标价按目标价成交
-            elif not np.isnan(hi) and hi >= pos.target:
-                exit_px, reason = pos.target * (1 - slip), "target"
-            # 时间止损：收盘价
-            elif pos.bars_held >= p.time_stop_days and not np.isnan(c):
-                exit_px, reason = c * (1 - slip), "time"
-
+            exit_px, reason = _apply_exit_rules(pos, d, mats, p, slip, ma20_prev_by_code)
             if exit_px is not None:
-                t = Trade(code=code, entry_date=pos.entry_date, entry_price=pos.entry_price,
+                t = Trade(code=pos.code, entry_date=pos.entry_date, entry_price=pos.entry_price,
                           shares=pos.shares, buy_fee=pos.buy_fee)
                 t.close(d, exit_px, reason, pos.bars_held, p)
                 trades.append(t)
@@ -382,8 +485,9 @@ def run(panel: Panel, sig: pd.DataFrame, p: Params, verbose: bool = False) -> di
             cand = by_date[d]
             if len(cand):
                 row = cand.iloc[0]
-                pending = {"code": row["code"], "target": float(row["ma20"]),
-                           "atr": float(row["atr"]), "sig_date": d}
+                pend = _pending_from_signal(row, d, close_m, p)
+                pending = {"code": row["code"], "atr": float(row["atr"]),
+                           "sig_date": d, **pend}
 
         # ---------- 4. 收盘估值 ----------
         eq = cash
@@ -533,7 +637,8 @@ def main(argv=None):
     ap.add_argument("--end", default=None)
     ap.add_argument("--capital", type=float, default=None)
     ap.add_argument("--gate-pct", type=float, default=5.0)
-    ap.add_argument("--stop-atr", type=float, default=1.5)
+    ap.add_argument("--stop-atr", type=float, default=None,
+                    help=f"止损 ATR 倍数，默认跟随 strategy2.STOP_ATR={s2.STOP_ATR}")
     ap.add_argument("--time-stop", type=int, default=10)
     ap.add_argument("--target-mode", default="fixed", choices=["fixed", "trailing"])
     ap.add_argument("--include-raw", action="store_true", help="把清洗失败的 raw 文件也纳入")

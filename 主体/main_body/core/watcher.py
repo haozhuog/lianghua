@@ -17,9 +17,9 @@
 """
 import datetime as dt
 import json
+import math
 import os
 import sys
-import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -41,6 +41,14 @@ CACHE_ROOT = getattr(cfg, "CACHE_DIR", None) or os.path.join(
 MIN_DIR = os.path.join(CACHE_ROOT, "minute")
 STATE_FILE = os.path.join(CACHE_ROOT, "watch_state.json")
 LOG_FILE = os.path.join(CACHE_ROOT, "watch_alert.log")
+
+_WATCH_LOGGER = "watch_alert"
+
+
+def _log():
+    """告警日志走核心 logging（文件 CACHE_DIR/log/quant.log，5MB×3 轮转）"""
+    from core.logging_setup import get_logger
+    return get_logger(_WATCH_LOGGER)
 _DEFAULT_CACHE_ROOT = CACHE_ROOT
 _DEFAULT_MIN_DIR = MIN_DIR
 _DEFAULT_STATE_FILE = STATE_FILE
@@ -138,9 +146,8 @@ def save_cache(code, df):
     out = df.copy()
     out["抓取时间"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     dst = cache_path(code)
-    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
-    out.to_csv(tmp, index=False, encoding="utf-8")
-    os.replace(tmp, dst)
+    from core.atomic_io import atomic_csv
+    atomic_csv(out, dst, encoding="utf-8")
 
 
 def load_cache(code):
@@ -171,14 +178,20 @@ def verdict_of(score):
     return "弱势下探"
 
 
-def analyze(code, df, stop=None, target=None, name=""):
-    """把窗口内的 5 分钟线算成一份结论字典；没有数据返回 None"""
-    if df is None or df.empty:
-        return None
-    dates = sorted(set(df["时间"].dt.date))
+def _split_window(df):
+    """把窗口切成「今天」和「之前几天」两部分（E-66：analyze 拆分第一步）"""
+    valid = df.dropna(subset=["时间"])
+    if valid.empty:
+        return None, valid, valid
+    dates = sorted(set(valid["时间"].dt.date))
     today = dates[-1]
-    t = df[df["时间"].dt.date == today].reset_index(drop=True)
-    y = df[df["时间"].dt.date != today]
+    t = valid[valid["时间"].dt.date == today].reset_index(drop=True)
+    y = valid[valid["时间"].dt.date != today]
+    return today, t, y
+
+
+def _price_stats(t, y):
+    """当日价格/量能基础量（纯计算，不涉及评分）"""
     last = t.iloc[-1]
     price = float(last["收"])
     open_ = float(t.iloc[0]["开"])
@@ -187,14 +200,17 @@ def analyze(code, df, stop=None, target=None, name=""):
     vol = float(t["量"].sum())
     amt = float(t["额"].sum())
     vwap = (amt / vol) if vol > 0 else price
+
     prev_close = None
     if not y.empty:
         yd = sorted(set(y["时间"].dt.date))[-1]
         prev_close = float(y[y["时间"].dt.date == yd].iloc[-1]["收"])
     chg = ((price / prev_close - 1) * 100) if prev_close else None
+
     orb = t.head(6)
     orb_high = float(orb["高"].max())
     orb_low = float(orb["低"].min())
+
     recent = t.tail(6)
     vol_recent = float(recent["额"].sum())
     vol_same = None
@@ -204,9 +220,11 @@ def analyze(code, df, stop=None, target=None, name=""):
         if not same.empty:
             vol_same = float(same["额"].sum())
     vol_ratio = (vol_recent / vol_same) if vol_same else None
+
     ma20 = float(t["收"].tail(20).mean()) if len(t) >= 20 else None
     rng = high - low
     pos = ((price - low) / rng) if rng > 0 else 0.5
+
     if price > orb_high:
         orb_state = "在上方"
     elif price < orb_low:
@@ -214,86 +232,124 @@ def analyze(code, df, stop=None, target=None, name=""):
     else:
         orb_state = "在区间内"
     bull = int((t["收"].tail(6) > t["开"].tail(6)).sum())
-    score = 0.0
-    score += 1.5 if price > vwap else -1.5
-    score += 1.0 if price > open_ else -1.0
-    if ma20:
-        score += 1.0 if price > ma20 else -1.0
-    if price > orb_high:
-        score += 1.0
-    elif price < orb_low:
-        score -= 1.0
-    if vol_ratio is not None:
-        if vol_ratio >= 1.5:
-            score += 1.0 if price >= vwap else -1.0
-        elif vol_ratio <= 0.7:
-            score -= 0.5
-    if pos >= 0.8:
-        score += 0.5
-    elif pos <= 0.2:
-        score -= 0.5
-    chg15 = None
-    if len(t) >= 4:
-        _c0 = float(t["收"].iloc[-4])
-        if _c0:
-            chg15 = (price / _c0 - 1) * 100
+
+    return {
+        "last": last, "price": price, "open": open_, "high": high, "low": low,
+        "vol": vol, "amt": amt, "vwap": vwap, "prev_close": prev_close, "chg": chg,
+        "orb_high": orb_high, "orb_low": orb_low, "orb_state": orb_state,
+        "vol_recent": vol_recent, "vol_same": vol_same, "vol_ratio": vol_ratio,
+        "ma20": ma20, "pos": pos, "bull": bull,
+        "chg15": _pct_change(t, -4),
+    }
+
+
+def _pct_change(t, offset):
+    """当前收盘相对第 offset 根（负数）的涨跌幅；不足则 None"""
+    if len(t) < abs(offset):
+        return None
+    base = float(t["收"].iloc[offset])
+    if not base:
+        return None
+    return (float(t["收"].iloc[-1]) / base - 1) * 100
+
+
+def _consec_red(t):
+    """连续收阴根数"""
     consec = 0
-    for _k in range(len(t) - 1, -1, -1):
-        if float(t["收"].iloc[_k]) < float(t["开"].iloc[_k]):
+    for k in range(len(t) - 1, -1, -1):
+        if float(t["收"].iloc[k]) < float(t["开"].iloc[k]):
             consec += 1
         else:
             break
-    decline = ""
-    if chg15 is not None and chg15 < -0.05:
-        _brk = []
-        if price < vwap:
-            _brk.append("破均价")
-        if price < orb_low:
-            _brk.append("破开盘低点")
-        if ma20 and price < ma20:
-            _brk.append("破5分钟MA20")
-        if chg15 <= -0.8:
-            _fast = "急跌"
-        elif chg15 <= -0.3:
-            _fast = "偏快下跌"
-        else:
-            _fast = "缓慢阴跌"
-        if vol_ratio and vol_ratio >= 1.5:
-            _vol = "放量 %0.1f 倍" % vol_ratio
-        elif vol_ratio and vol_ratio <= 0.7:
-            _vol = "缩量 %0.1f 倍" % vol_ratio
-        else:
-            _vol = "量能平平"
-        decline = "%s（15分钟 %+.2f%%，%s%s）" % (
-            _fast, chg15, _vol, ("，" + "，".join(_brk)) if _brk else "")
-    # ---------- 势能分（-100 ~ +100）----------
-    chg30 = None
-    prior15 = None
+    return consec
+
+
+def _score(st, price):
+    """旧版 0 分制打分（面板「强度」列与 verdict_of 使用）"""
+    score = 0.0
+    score += 1.5 if price > st["vwap"] else -1.5
+    score += 1.0 if price > st["open"] else -1.0
+    if st["ma20"]:
+        score += 1.0 if price > st["ma20"] else -1.0
+    if price > st["orb_high"]:
+        score += 1.0
+    elif price < st["orb_low"]:
+        score -= 1.0
+    vr = st["vol_ratio"]
+    if vr is not None:
+        if vr >= 1.5:
+            score += 1.0 if price >= st["vwap"] else -1.0
+        elif vr <= 0.7:
+            score -= 0.5
+    if st["pos"] >= 0.8:
+        score += 0.5
+    elif st["pos"] <= 0.2:
+        score -= 0.5
+    return score
+
+
+def _decline_text(st, price):
+    """下跌说明文字（急跌/阴跌 + 破位 + 量能）"""
+    chg15 = st["chg15"]
+    if chg15 is None or chg15 >= -0.05:
+        return ""
+    brk = []
+    if price < st["vwap"]:
+        brk.append("破均价")
+    if price < st["orb_low"]:
+        brk.append("破开盘低点")
+    if st["ma20"] and price < st["ma20"]:
+        brk.append("破5分钟MA20")
+    if chg15 <= -0.8:
+        fast = "急跌"
+    elif chg15 <= -0.3:
+        fast = "偏快下跌"
+    else:
+        fast = "缓慢阴跌"
+    vr = st["vol_ratio"]
+    if vr and vr >= 1.5:
+        vol = "放量 %0.1f 倍" % vr
+    elif vr and vr <= 0.7:
+        vol = "缩量 %0.1f 倍" % vr
+    else:
+        vol = "量能平平"
+    return "%s（15分钟 %+.2f%%，%s%s）" % (
+        fast, chg15, vol, ("，" + "，".join(brk)) if brk else "")
+
+
+def _momentum(t, st, price):
+    """势能分（-100 ~ +100）+ 标签 + 提示（E-66：从 analyze 抽出的纯函数）"""
+    chg15 = st["chg15"]
+    chg30 = prior15 = None
     if len(t) >= 7:
-        _c7 = float(t["收"].iloc[-7])
-        if _c7:
-            chg30 = (price / _c7 - 1) * 100
-            prior15 = (float(t["收"].iloc[-4]) / _c7 - 1) * 100
+        c7 = float(t["收"].iloc[-7])
+        if math.isfinite(c7) and c7 > 0:
+            chg30 = (price / c7 - 1) * 100
+            prior15 = (float(t["收"].iloc[-4]) / c7 - 1) * 100
     elif len(t) >= 4:
-        _c0s = float(t["收"].iloc[0])
-        if _c0s:
-            prior15 = (float(t["收"].iloc[-4]) / _c0s - 1) * 100
+        c0s = float(t["收"].iloc[0])
+        if math.isfinite(c0s) and c0s > 0:
+            prior15 = (float(t["收"].iloc[-4]) / c0s - 1) * 100
 
     def _clamp(v):
+        if v is None or not math.isfinite(v):
+            return 0.0
         return max(-1.0, min(1.0, v))
 
-    _speed = _clamp((chg15 or 0.0) / 1.0)                      # 速度 40%：15分钟涨跌 1% 打满
-    _accel = _clamp(((chg15 or 0.0) - (prior15 or 0.0)) / 0.6)  # 加速度 20%
-    if vol_ratio:
-        _voln = _clamp((vol_ratio - 1.0) / 1.5) * (1.0 if (chg15 or 0) >= 0 else -1.0)
+    speed = _clamp((chg15 or 0.0) / 1.0)                       # 速度 40%
+    accel = _clamp(((chg15 or 0.0) - (prior15 or 0.0)) / 0.6)   # 加速度 20%
+    vr = st["vol_ratio"]
+    if vr is not None and math.isfinite(vr):
+        voln = _clamp((vr - 1.0) / 1.5) * (1.0 if (chg15 or 0) >= 0 else -1.0)
     else:
-        _voln = 0.0
-    _posn = (pos - 0.5) * 2.0                                  # 位置 10%
-    _contn = _clamp((bull / 6.0 - 0.5) * 2.0)                  # 连续性 10%
+        voln = 0.0
+    posn = (st["pos"] - 0.5) * 2.0                             # 位置 10%
+    contn = _clamp((st["bull"] / 6.0 - 0.5) * 2.0)             # 连续性 10%
+    consec = st["consec_down"]
     if consec >= 3:
-        _contn = max(-1.0, _contn - 0.5)
-    momentum = int(round((_speed * 0.4 + _accel * 0.2 + _voln * 0.2
-                          + _posn * 0.1 + _contn * 0.1) * 100))
+        contn = max(-1.0, contn - 0.5)
+    momentum = int(round((speed * 0.4 + accel * 0.2 + voln * 0.2
+                          + posn * 0.1 + contn * 0.1) * 100))
     if momentum >= 60:
         mom_tag = "强势上攻"
     elif momentum >= 30:
@@ -304,32 +360,55 @@ def analyze(code, df, stop=None, target=None, name=""):
         mom_tag = "偏弱"
     else:
         mom_tag = "加速下跌"
-    mom_tip = ""
-    _vr = vol_ratio or 0.0
-    if pos >= 0.85 and _vr and _vr <= 0.8:
-        mom_tip = "贴着今日高点但量能没跟上，上涨乏力"
-    elif (chg30 or 0) > 0 and _accel < -0.3:
-        mom_tip = "涨势在减速"
-    elif (chg30 or 0) < 0 and _vr >= 1.5 and _accel > 0.3:
-        mom_tip = "放量下跌且在加速"
-    elif (chg30 or 0) < 0 and _vr >= 2.0:
-        mom_tip = "放量下跌（量能 %.1f 倍）" % _vr
 
-    to_stop = ((stop / price - 1) * 100) if stop else None
-    to_target = ((target / price - 1) * 100) if target else None
+    mom_tip = ""
+    v = vr if (vr is not None and math.isfinite(vr)) else 0.0
+    if st["pos"] >= 0.85 and v and v <= 0.8:
+        mom_tip = "贴着今日高点但量能没跟上，上涨乏力"
+    elif (chg30 or 0) > 0 and accel < -0.3:
+        mom_tip = "涨势在减速"
+    elif (chg30 or 0) < 0 and v >= 1.5 and accel > 0.3:
+        mom_tip = "放量下跌且在加速"
+    elif (chg30 or 0) < 0 and v >= 2.0:
+        mom_tip = "放量下跌（量能 %.1f 倍）" % v
+    return chg30, momentum, mom_tag, mom_tip
+
+
+def analyze(code, df, stop=None, target=None, name=""):
+    """把窗口内的 5 分钟线算成一份结论字典；没有数据返回 None
+
+    E-66：原函数 CC≈57，拆成 _split_window/_price_stats/_pct_change/_consec_red/
+    _score/_decline_text/_momentum 七个纯函数，这里只做编排，输出字段完全不变。
+    """
+    if df is None or df.empty:
+        return None
+    today, t, y = _split_window(df)
+    if today is None or t.empty:
+        return None
+    st = _price_stats(t, y)
+    price = st["price"]
+    if not (math.isfinite(price) and price > 0):
+        return None
+    st["consec_down"] = _consec_red(t)
+    score = _score(st, price)
+    decline = _decline_text(st, price)
+    chg30, momentum, mom_tag, mom_tip = _momentum(t, st, price)
+
+    to_stop = ((stop / price - 1) * 100) if (stop and price > 0) else None
+    to_target = ((target / price - 1) * 100) if (target and price > 0) else None
     return {
         "code": code, "name": name, "date": today,
-        "time": last["时间"].strftime("%H:%M"),
-        "price": price, "open": open_, "high": high, "low": low,
-        "prev_close": prev_close, "chg_pct": chg,
-        "vwap": vwap, "vwap_dev": (price / vwap - 1) * 100 if vwap else 0.0,
-        "range_pos": pos, "orb_high": orb_high, "orb_low": orb_low,
-        "orb_state": orb_state,
-        "vol_recent": vol_recent, "vol_same": vol_same, "vol_ratio": vol_ratio,
-        "ma20": ma20, "bull6": bull, "bars_today": len(t), "bars_total": len(df),
+        "time": st["last"]["时间"].strftime("%H:%M"),
+        "price": price, "open": st["open"], "high": st["high"], "low": st["low"],
+        "prev_close": st["prev_close"], "chg_pct": st["chg"],
+        "vwap": st["vwap"], "vwap_dev": ((price / st["vwap"] - 1) * 100) if st["vwap"] > 0 else 0.0,
+        "range_pos": st["pos"], "orb_high": st["orb_high"], "orb_low": st["orb_low"],
+        "orb_state": st["orb_state"],
+        "vol_recent": st["vol_recent"], "vol_same": st["vol_same"], "vol_ratio": st["vol_ratio"],
+        "ma20": st["ma20"], "bull6": st["bull"], "bars_today": len(t), "bars_total": len(df),
         "stop": stop, "target": target, "to_stop": to_stop, "to_target": to_target,
         "score": score, "verdict": verdict_of(score),
-        "chg15": chg15, "consec_down": consec, "decline": decline,
+        "chg15": st["chg15"], "consec_down": st["consec_down"], "decline": decline,
         "chg30": chg30, "momentum": momentum, "mom_tag": mom_tag, "mom_tip": mom_tip,
     }
 
@@ -345,8 +424,8 @@ def format_lines(a):
     try:
         if a["date"] != dt.date.today():
             tshow = "%s %s" % (a["date"].strftime("%m-%d"), a["time"])
-    except Exception:
-        pass
+    except Exception as e:
+        _log().warning("format_lines 失败: %s", e, exc_info=True)
     out.append("%s 现价 %.3f  %s" % (tshow, a["price"], chg))
     out.append("均价 %.3f（%+.2f%%）" % (a["vwap"], a["vwap_dev"]))
     out.append("开盘30分钟 %.3f~%.3f  %s" % (a["orb_low"], a["orb_high"], a["orb_state"]))
@@ -384,14 +463,10 @@ def load_state():
 
 def save_state(state):
     try:
-        p = _state_file()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
-    except Exception:
-        pass
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(_state_file(), state, indent=1)
+    except Exception as e:
+        _log().warning("save_state 失败: %s", e, exc_info=True)
 
 
 def check_alerts(a, state):
@@ -466,13 +541,11 @@ def push_alerts(a, fired):
 
 
 def append_log(text):
+    """盯盘告警日志（E-48）：改走 logging + 5MB×3 轮转，避免无限增长"""
     try:
-        p = _log_file()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
-    except Exception:
-        pass
+        _log().info(text)
+    except Exception as e:
+        _log().warning("append_log 失败: %s", e, exc_info=True)
 
 
 def loop(codes, levels=None, interval=POLL, out=print, should_stop=None,
@@ -502,8 +575,8 @@ def loop(codes, levels=None, interval=POLL, out=print, should_stop=None,
                 if on_data is not None:
                     try:
                         on_data(a, df)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        _log().debug("loop 失败: %s", e, exc_info=True)
                 if not live:
                     out("  （非交易时段：显示最近窗口，不推送）")
                     continue

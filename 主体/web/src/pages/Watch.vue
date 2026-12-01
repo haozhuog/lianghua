@@ -49,7 +49,12 @@ async function refreshOnce() {
     mergeItems(r.items)
     lastTime.value = r.time
     const bad = r.items.filter((x) => x.error)
-    if (bad.length) ElMessage.warning(bad.map((x) => `${x.code}: ${x.error}`).join('；'))
+    const staleItems = r.items.filter((x) => x.stale)
+    if (r.error) ElMessage.warning(r.error)
+    else if (bad.length) ElMessage.warning(bad.map((x) => `${x.code}: ${x.error}`).join('；'))
+    else if (staleItems.length) {
+      ElMessage.warning(staleItems.map((x) => `${x.code} 使用旧缓存(${x.stale_error || '刷新失败'})`).join('；'))
+    }
   } catch (e) {
     ElMessage.error(err(e))
   } finally {

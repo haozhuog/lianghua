@@ -11,7 +11,6 @@ import time
 from types import SimpleNamespace
 
 import pandas as pd
-import pytest
 
 from conftest import make_csv
 from server import job, tasks

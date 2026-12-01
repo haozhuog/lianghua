@@ -219,8 +219,10 @@ def plan_for(code):
     d = last_run(with_kline=False) or {}
     for s in d.get("watch", []) + d.get("rec", []):
         if str(s.get("code")) == str(code):
+            # E-53：把赔率口径一起带出去，前端才知道这个赔率是策略1 还是策略2 的算法
             return {k: s.get(k) for k in ("price", "stop_loss", "target_price", "buy_score",
-                                          "odds", "level", "score", "satisfied", "cond_total",
+                                          "odds", "odds_basis", "price_basis", "source_basis",
+                                          "level", "score", "satisfied", "cond_total",
                                           "risk_level", "extra_info", "buy_detail")}
     return None
 
@@ -365,7 +367,7 @@ def open_folder(target):
         else:
             subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
-        raise ValueError(f"无法打开目录: {e}")
+        raise ValueError(f"无法打开目录: {e}") from e
     return path
 
 

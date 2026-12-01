@@ -3,18 +3,24 @@
 新浪抓取 + 新浪复权因子（前复权）
 保存时记录复权状态
 """
-import akshare as ak
+try:
+    import akshare as ak
+except Exception:            # 允许在没有 akshare 的环境里 import（只影响联网取数）
+    ak = None
 import pandas as pd
 import numpy as np
 import os
 import re
 import json
 import time
-import threading
 import random
 import datetime
 import requests
 from config import settings as cfg
+
+from core.logging_setup import echo, get_logger as _get_logger
+
+_log = _get_logger(__name__)
 
 
 # ==================== 复权因子处理 ====================
@@ -109,14 +115,14 @@ def _ssl_ctx(level=1):
     try:
         import certifi
         c.load_verify_locations(certifi.where())
-    except Exception:
-        pass
+    except Exception as e:
+        _log.warning("_ssl_ctx 失败: %s", e, exc_info=True)
     c.check_hostname = True
     c.verify_mode = ssl.CERT_REQUIRED
     try:
         c.set_ciphers(f"DEFAULT@SECLEVEL={level}")
-    except Exception:
-        pass
+    except Exception as e:
+        _log.debug("_ssl_ctx 失败: %s", e, exc_info=True)
     return c
 
 
@@ -164,6 +170,38 @@ def _etf_names_from_sina():
     return {}
 
 
+# ---- akshare 私有接口封装（E-46）----
+# 这些名字是 akshare 内部/半公开 API，1.20.x 起有过改名（tool_trade_date_hist_sina ->
+# tool_trade_date_hist）。这里统一用 getattr 兜底，避免升级后整个模块 import 就炸。
+def _ak(name_candidates, *args, **kwargs):
+    fn = None
+    for n in name_candidates:
+        fn = getattr(ak, n, None)
+        if callable(fn):
+            break
+    if fn is None:
+        raise AttributeError("akshare 缺少接口: %s" % " / ".join(name_candidates))
+    try:
+        return fn(*args, **kwargs)
+    except TypeError as e:
+        # 仅当签名确实不认关键字参数时退回位置参数，避免吞掉函数内部的 TypeError
+        msg = str(e)
+        if kwargs and ("unexpected keyword" in msg or "positional argument" in msg):
+            return fn(*args)
+        raise
+
+
+AK_CALENDAR_FUNCS = ("tool_trade_date_hist_sina", "tool_trade_date_hist",
+                     "tool_trade_date_hist_sina_em", "tool_trade_date_hist_em")
+
+
+def ak_available():
+    """akshare 是否可用且关键接口存在（供 smoke_test / 启动自检使用）"""
+    if ak is None:
+        return False
+    return any(callable(getattr(ak, n, None)) for n in AK_CALENDAR_FUNCS)
+
+
 def get_all_etf_names():
     """获取所有ETF代码->名称映射
 
@@ -172,7 +210,7 @@ def get_all_etf_names():
     """
     for i in range(2):
         try:
-            df = ak.fund_etf_category_sina(symbol="ETF基金")
+            df = _ak(("fund_etf_category_sina",), symbol="ETF基金")
             if df is not None and not df.empty:
                 # 去掉 sh/sz 前缀，只保留6位数字代码
                 df["代码"] = (df["代码"].astype(str)
@@ -182,13 +220,13 @@ def get_all_etf_names():
                 if not df.empty:
                     return dict(zip(df["代码"], df["名称"]))
         except Exception as e:
-            print(f"  [警告] akshare 取名称失败（第{i + 1}/2 次）: {e}")
+            echo(f"  [警告] akshare 取名称失败（第{i + 1}/2 次）: {e}", "warning")
             time.sleep(1)
     names = _etf_names_from_sina()
     if names:
-        print(f"  [提示] 主源失败，已用备用源取到 {len(names)} 个名称")
+        echo(f"  [提示] 主源失败，已用备用源取到 {len(names)} 个名称", "warning")
     else:
-        print("  [警告] 获取ETF名称失败：主源与备用源均不可用（行情不受影响）")
+        echo("  [警告] 获取ETF名称失败：主源与备用源均不可用（行情不受影响）", "warning")
     return names
 
 
@@ -200,7 +238,11 @@ def fetch_sina_raw(symbol):
     else:
         sina_symbol = "sz" + symbol
 
-    df = ak.fund_etf_hist_sina(symbol=sina_symbol)
+    if callable(getattr(ak, "fund_etf_hist_sina", None)):
+        df = _ak(("fund_etf_hist_sina",), symbol=sina_symbol)
+    else:
+        # 东方财富接口只认 6 位纯数字代码，不能带 sh/sz 前缀
+        df = _ak(("fund_etf_hist_em",), symbol=str(symbol))
     if df is None or df.empty:
         return None
 
@@ -239,7 +281,7 @@ def fetch_sina(symbol):
         if k < 2:
             time.sleep(0.5 * (k + 1))
 
-    print(f"  [警告] {symbol} 复权因子获取失败，暂按不复权保存")
+    echo(f"  [警告] {symbol} 复权因子获取失败，暂按不复权保存", "warning")
     df["原始收盘"] = df["收盘"]
     return df, False
 
@@ -256,7 +298,7 @@ def fetch_with_retry(symbol, max_retries=None):
         except Exception as e:
             # 只打印，不中断重试；原来 except: pass 会把网络/解析错误全吞掉，
             # 抓取失败时只能看到"None"，没法判断是接口挂了还是代码错了。
-            print(f"  [抓取] {symbol} 第 {attempt}/{max_retries} 次失败: {e}")
+            echo(f"  [抓取] {symbol} 第 {attempt}/{max_retries} 次失败: {e}", "warning")
         if attempt < max_retries:
             time.sleep(random.uniform(0, 3))
     return None, False
@@ -268,8 +310,8 @@ def _csv_last_date_str(path):
         df = pd.read_csv(path, usecols=["日期"])
         if not df.empty:
             return pd.to_datetime(df["日期"]).max().strftime("%Y%m%d")
-    except Exception:
-        pass
+    except Exception as e:
+        _log.warning("_csv_last_date_str 失败: %s", e, exc_info=True)
     return ""
 
 
@@ -301,18 +343,12 @@ def save_etf_data(symbol, df, name=None, adjusted=False):
 
     os.makedirs(cfg.ETF_DATA_DIR, exist_ok=True)
     file_path = os.path.join(cfg.ETF_DATA_DIR, filename)
-    tmp_path = file_path + ".tmp"
 
     try:
-        df.to_csv(tmp_path, index=False, encoding="utf-8-sig")
-        os.replace(tmp_path, file_path)
+        from core.atomic_io import atomic_csv
+        atomic_csv(df, file_path)
     except Exception as e:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-        print(f"  [保存失败] {filename}: {e}")
+        echo(f"  [保存失败] {filename}: {e}", "error")
         raise
 
     # 清理同代码不同名称的旧 CSV（防止 ETF 改名后残留旧数据）
@@ -321,8 +357,8 @@ def save_etf_data(symbol, df, name=None, adjusted=False):
         if os.path.abspath(old_path) != target_abs:
             try:
                 os.remove(old_path)
-            except Exception:
-                pass
+            except Exception as e:
+                _log.warning("save_etf_data 失败: %s", e, exc_info=True)
 
     return file_path
 
@@ -350,14 +386,14 @@ def get_dynamic_etf_list(top_n=None, use_cache=True, return_source=False):
                 data = json.load(f)
             codes = [c for c in data.get("codes", []) if not str(c).startswith(("511", "15900"))]
             if len(codes) >= 50 and (data.get("full") or len(codes) >= top_n):   # POOL300：旧缓存不够 top_n 就重抓
-                print(f"  [数据来源] 当日缓存（{min(len(codes), top_n)} 只）")
+                echo(f"  [数据来源] 当日缓存（{min(len(codes), top_n)} 只）")
                 return (codes[:top_n], "cache") if return_source else codes[:top_n]
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("get_dynamic_etf_list 失败: %s", e, exc_info=True)
 
     # 从新浪获取实时行情
     try:
-        df = ak.fund_etf_category_sina(symbol="ETF基金")
+        df = _ak(("fund_etf_category_sina",), symbol="ETF基金")
         if df is None or df.empty:
             raise ValueError("新浪返回空数据")
 
@@ -379,20 +415,18 @@ def get_dynamic_etf_list(top_n=None, use_cache=True, return_source=False):
         codes = full[:top_n]
 
         if len(codes) >= 50:
-            tmp = cache_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"date": today, "codes": full, "full": True}, f, ensure_ascii=False)
-            os.replace(tmp, cache_file)
-            print(f"  [数据来源] 新浪实时行情前 {len(codes)} 只")
+            from core.atomic_io import atomic_write_json as _awj
+            _awj(cache_file, {"date": today, "codes": full, "full": True})
+            echo(f"  [数据来源] 新浪实时行情前 {len(codes)} 只")
             return (codes, "sina") if return_source else codes
         else:
-            print(f"  [数据来源] 新浪只返回 {len(codes)} 只，改用配置列表")
+            echo(f"  [数据来源] 新浪只返回 {len(codes)} 只，改用配置列表", "warning")
     except Exception as e:
-        print(f"  [数据来源] 新浪失败（{e}），改用配置列表")
+        echo(f"  [数据来源] 新浪失败（{e}），改用配置列表", "warning")
 
     # 回退到配置列表
     fallback = cfg.ETF_LIST[:top_n]
-    print(f"  [数据来源] 配置列表（{len(fallback)} 只）")
+    echo(f"  [数据来源] 配置列表（{len(fallback)} 只）")
     return (fallback, "fallback") if return_source else fallback
 
 
@@ -432,6 +466,8 @@ def clean_data(df, ref_date=None):
 
     # ===== 先修正断崖（在长度检查之前）=====
     df = fix_breaks(df)
+    if (df[price_cols] <= 0).any().any() or not np.isfinite(df[price_cols].to_numpy(float)).all():
+        return None
 
     # ===== 异常涨跌剔除（只检查相邻交易日，间隔<=7天）=====
     for _ in range(50):
@@ -479,8 +515,8 @@ def load_local_data(symbol):
     for path in find_etf_files(symbol):
         try:
             return pd.read_csv(path)
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("load_local_data 失败: %s", e, exc_info=True)
     return None
 
 
@@ -505,8 +541,8 @@ def load_codes_clean(codes):
             prev = result.get(code)
             if prev is None or (df["日期"].iloc[-1], len(df)) > (prev["日期"].iloc[-1], len(prev)):
                 result[code] = df
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("load_codes_clean 失败: %s", e, exc_info=True)
     return result
 
 
@@ -528,8 +564,8 @@ def load_all_clean():
             prev = result.get(code)
             if prev is None or (df["日期"].iloc[-1], len(df)) > (prev["日期"].iloc[-1], len(prev)):
                 result[code] = df
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("load_all_clean 失败: %s", e, exc_info=True)
     if result:
         # 剔除相对市场最新交易日明显停牌/退市滞后的个别标的
         market_last = max(d["日期"].iloc[-1] for d in result.values())
@@ -576,9 +612,8 @@ def refresh_all_local():
                 removed = original_len - len(cleaned)
                 removed_rows += removed
 
-                tmp = path + ".tmp"
-                cleaned.to_csv(tmp, index=False, encoding="utf-8-sig")
-                os.replace(tmp, path)
+                from core.atomic_io import atomic_csv
+                atomic_csv(cleaned, path)
                 ok += 1
             else:
                 # 不合格 → 过滤无效价格并修正断崖后保存为 raw
@@ -598,9 +633,8 @@ def refresh_all_local():
                     df2["复权"] = adj_value
                 df2["清洗"] = "raw"
 
-                tmp = path + ".tmp"
-                df2.to_csv(tmp, index=False, encoding="utf-8-sig")
-                os.replace(tmp, path)
+                from core.atomic_io import atomic_csv
+                atomic_csv(df2, path)
                 bad.append(code)
         except Exception:
             bad.append(code)
@@ -609,10 +643,105 @@ def refresh_all_local():
 
 
 
+def _break_factors(close, threshold_low=0.6, threshold_high=1.6, max_iter=50):
+    """找出价格断崖，返回 [(idx, factor), ...]（升序，idx 为断崖当日位置）
+
+    factor = 断崖当日收盘 / 前一日收盘。份额折算、拆分、除权都会落在阈值外。
+    """
+    close = pd.to_numeric(pd.Series(close), errors="coerce").reset_index(drop=True)
+    cur = close.to_numpy(dtype=float, copy=True)
+    out = []
+    for _ in range(max_iter):
+        prev = np.roll(cur, 1)
+        prev[0] = np.nan
+        valid = (cur > 0) & (prev > 0) & np.isfinite(cur) & np.isfinite(prev)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where(valid, cur / prev, np.nan)
+        mask = valid & ((ratio < threshold_low) | (ratio > threshold_high))
+        if not mask.any():
+            break
+        idx = int(np.flatnonzero(mask)[-1])
+        if idx <= 0:
+            break
+        factor = float(cur[idx] / cur[idx - 1])
+        if not (np.isfinite(factor) and factor > 0):
+            break
+        # 只修正前段价格以便继续找更早的断崖；真实数据不动
+        cur[:idx] = cur[:idx] * factor
+        out.append((idx, factor))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def split_factors(df, threshold_low=0.6, threshold_high=1.6, price_only=True):
+    """把 detect 到的断崖转成「份额折算因子」，用于把折算前口径换算到折算后。
+
+    返回 {日期字符串(YYYY-MM-DD): 累计因子}，含义：
+        折算前价格 × 累计因子 ≈ 折算后价格（并建议份额 ÷ 累计因子）
+    没有断崖返回 {}。
+
+    price_only=True 时只认可「原始收盘」也同步跳变、且幅度与 收盘 一致 的断崖
+    （真实份额折算）。仅有后复权收盘跳变、原始收盘连续的，是分红/复权因子
+    切换，交给加法复权处理，不能当折算。
+    """
+    if df is None or df.empty or "收盘" not in df.columns:
+        return {}
+    d = df.copy()
+    d["日期"] = pd.to_datetime(d["日期"], errors="coerce")
+    d = d.dropna(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+    if len(d) < 2:
+        return {}
+    raw = None
+    if "原始收盘" in d.columns:
+        raw_s = pd.to_numeric(d["原始收盘"], errors="coerce").reset_index(drop=True)
+        if raw_s.notna().sum() >= 2:
+            raw = raw_s
+    close = pd.to_numeric(d["收盘"], errors="coerce").reset_index(drop=True)
+
+    # 优先从「原始收盘」找断崖：份额折算/拆分裸价必跳，分红只动几个百分点。
+    # 后复权收盘（akshare 口径）在折算日连续，光看它什么都发现不了。
+    if raw is not None:
+        breaks = _break_factors(raw.where(raw > 0), threshold_low, threshold_high)
+        if not breaks and price_only:
+            return {}
+    else:
+        breaks = _break_factors(close, threshold_low, threshold_high)
+    if not breaks:
+        return {}
+
+    factors = {idx: fac for idx, fac in breaks}
+    if price_only and raw is not None:
+        # 复权收盘同方向跳变才可能；反向跳变说明数据错位，不认。
+        # 幅度不需要一致：折算日前后分红累计值不变，后复权价只是连续（akshare 口径）。
+        c_breaks = dict(_break_factors(close, threshold_low, threshold_high))
+        for idx, fac in list(factors.items()):
+            cf = c_breaks.get(idx)
+            if cf is None:
+                continue           # 复权收盘连续（akshare 口径）→ 确实是折算
+            same_dir = ((cf < threshold_low) and (fac < threshold_low)) or (
+                (cf > threshold_high) and (fac > threshold_high)
+            )
+            if not same_dir:
+                del factors[idx]
+
+    if not factors:
+        return {}
+    cum = {}
+    total = 1.0
+    for idx in sorted(factors, reverse=True):
+        total *= float(factors[idx])
+        cum[str(d["日期"].iloc[idx])[:10]] = total
+    return cum
+
+
 def fix_breaks(df, threshold_low=0.6, threshold_high=1.6):
     """
-    修正前复权数据的断崖（份额折算/分红造成）
-    不管间隔多少天，都按价格比值异常处理
+    修正复权价序列的断崖（份额折算、拆分、复权因子切换造成）
+
+    只缩放开高低收，**绝不动「原始收盘」**：本项目复权口径是加法
+    （hfq = 裸价 + 累计分红），原始收盘是真实成交价，任何派生量
+    （裸收、止损/目标/保本、前向收益、to_qfq 的 offset）都靠它反推。
+    折算前段同时按 1/factor 反向缩放成交量，保持成交额不变。
     """
     if df is None or df.empty or "日期" not in df.columns or "收盘" not in df.columns:
         return df
@@ -629,8 +758,64 @@ def fix_breaks(df, threshold_low=0.6, threshold_high=1.6):
     if "原始收盘" in df.columns:
         df["原始收盘"] = pd.to_numeric(df["原始收盘"], errors="coerce")
 
+    # 优先按「份额折算」处理：因子取自原始收盘，价格走按行仿射变换
+    # 优先：有「原始收盘」时，仅对「收盘」自身仍存在同向断崖的折算日做仿射修补，
+    # 保证对已修复数据或 akshare 连续后复权数据反复调用完全幂等。
+    # 仿射公式：new = (old - div) * factor + div，其中 div = old_close - raw，
+    # 既保留每行各自累计分红，又等比例缩小高低振幅，不虚高 ATR。
+    if "原始收盘" in df.columns:
+        raw_s = pd.to_numeric(df["原始收盘"], errors="coerce")
+        r_breaks = _break_factors(raw_s, threshold_low, threshold_high)
+        c_breaks = dict(_break_factors(df["收盘"], threshold_low, threshold_high))
+        unfixed = []
+        for idx, rf in r_breaks:
+            cf = c_breaks.get(idx)
+            if cf is None:
+                continue
+            if (rf < 1.0 and cf < 1.0) or (rf > 1.0 and cf > 1.0):
+                unfixed.append((idx, str(df["日期"].iloc[idx])[:10], rf))
+        if unfixed:
+            unfixed.sort(key=lambda x: x[0], reverse=True)
+            cum = 1.0
+            fix_splits = {}
+            for _idx, day_s, rf in unfixed:
+                cum *= rf
+                fix_splits[day_s] = cum
+            raw_vals = raw_s.to_numpy(dtype=float, copy=True)
+            old_close = pd.to_numeric(df["收盘"], errors="coerce").to_numpy(dtype=float, copy=True)
+            split_days = np.array(sorted(fix_splits.keys()), dtype="U10")
+            split_cum = np.array([float(fix_splits[d]) for d in split_days], dtype=float)
+            ok = np.isfinite(split_cum) & (split_cum > 0) & (split_cum != 1.0)
+            split_days, split_cum = split_days[ok], split_cum[ok]
+            if len(split_days):
+                days = df["日期"].astype(str).str[:10].to_numpy()
+                pos = np.searchsorted(split_days, days, side="right")
+                factor_row = np.ones(len(df), dtype=float)
+                has = pos < len(split_days)
+                factor_row[has] = split_cum[pos[has]]
+                valid_row = (
+                    (factor_row != 1.0)
+                    & np.isfinite(raw_vals)
+                    & (raw_vals > 0)
+                    & np.isfinite(old_close)
+                )
+                if valid_row.any():
+                    div = np.zeros(len(df), dtype=float)
+                    div[valid_row] = old_close[valid_row] - raw_vals[valid_row]
+                    for col in price_cols:
+                        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float, copy=True)
+                        m = valid_row & np.isfinite(vals)
+                        vals[m] = (vals[m] - div[m]) * factor_row[m] + div[m]
+                        df[col] = vals
+                    if "成交量" in df.columns:
+                        vol = pd.to_numeric(df["成交量"], errors="coerce").to_numpy(dtype=float, copy=True)
+                        mv = valid_row & np.isfinite(vol)
+                        vol[mv] = vol[mv] / factor_row[mv]
+                        df["成交量"] = vol
+
+    # 没有可识别的份额折算、或仍有非折算断崖时，继续按纯比例修补
     for _ in range(50):
-        c = df["收盘"]
+        c = pd.to_numeric(df["收盘"], errors="coerce")
         prev_c = c.shift(1)
         valid = (c > 0) & (prev_c > 0) & np.isfinite(c) & np.isfinite(prev_c)
         ratio = pd.Series(np.nan, index=df.index, dtype=float)
@@ -639,23 +824,25 @@ def fix_breaks(df, threshold_low=0.6, threshold_high=1.6):
         if not mask.any():
             break
 
-        idx = int(df[mask].index[-1])
-        if idx <= 0:
+        pos = int(np.flatnonzero(mask.to_numpy())[-1])
+        if pos <= 0:
             break
-        factor = float(df["收盘"].iloc[idx] / df["收盘"].iloc[idx - 1])
+        factor = float(c.iloc[pos] / c.iloc[pos - 1])
         if not (np.isfinite(factor) and factor > 0):
             break
 
-        # 断崖前的所有 OHLC 乘以 factor（让整段连续）
+        # 断崖前的所有 OHLC 乘以 factor（让整段连续）；原始收盘保持真实成交价
+        head = slice(0, pos)
         for col in price_cols:
-            df.loc[:idx - 1, col] = df.loc[:idx - 1, col] * factor
-        if "原始收盘" in df.columns:
-            df.loc[:idx - 1, "原始收盘"] = df.loc[:idx - 1, "原始收盘"] * factor
+            vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float, copy=True)
+            vals[head] = vals[head] * factor
+            df[col] = vals
+        if "成交量" in df.columns and factor != 0:
+            vol = pd.to_numeric(df["成交量"], errors="coerce").to_numpy(dtype=float, copy=True)
+            vol[head] = vol[head] / factor
+            df["成交量"] = vol
 
     return df
-
-
-
 
 
 def to_qfq(hfq_df):
@@ -727,21 +914,16 @@ def get_qfq_display(symbol, hfq_df):
                 hit = abs(c_last - expected_last) < 1e-4 and abs(c_first - expected_first) < 1e-4
             if hit:
                 return cached
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("get_qfq_display 失败: %s", e, exc_info=True)
 
     # 重算并原子写盘
     qfq_df = to_qfq(hfq_df)
-    tmp = cache_file + ".tmp"
     try:
-        qfq_df.to_csv(tmp, index=False, encoding="utf-8-sig")
-        os.replace(tmp, cache_file)
-    except Exception:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
+        from core.atomic_io import atomic_csv
+        atomic_csv(qfq_df, cache_file)
+    except Exception as e:
+        _log.warning("get_qfq_display 失败: %s", e, exc_info=True)
     return qfq_df
 
 
@@ -758,8 +940,8 @@ def clean_qfq_cache(keep_codes):
         if code not in keep_codes:
             try:
                 os.remove(os.path.join(cache_dir, f))
-            except Exception:
-                pass
+            except Exception as e:
+                _log.debug("clean_qfq_cache 失败: %s", e, exc_info=True)
 
 
 # ==================== A 股交易日历与目标日期 ====================
@@ -786,7 +968,9 @@ def _parse_trade_date(val):
 def _load_akshare_calendar():
     dates = set()
     try:
-        cal_path = os.path.join(os.path.dirname(ak.__file__), "file_fold", "calendar.json")
+        if ak is None:
+            return dates
+        cal_path = os.path.join(os.path.dirname(getattr(ak, "__file__", "") or ""), "file_fold", "calendar.json")
         if os.path.isfile(cal_path):
             with open(cal_path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
@@ -795,8 +979,8 @@ def _load_akshare_calendar():
                     d = _parse_trade_date(item)
                     if d is not None:
                         dates.add(d)
-    except Exception:
-        pass
+    except Exception as e:
+        _log.debug("_load_akshare_calendar 失败: %s", e, exc_info=True)
     return dates
 
 
@@ -817,8 +1001,8 @@ def _load_cached_calendar():
                     d = _parse_trade_date(item)
                     if d is not None:
                         dates.add(d)
-    except Exception:
-        pass
+    except Exception as e:
+        _log.warning("_load_cached_calendar 失败: %s", e, exc_info=True)
     return dates
 
 
@@ -826,19 +1010,12 @@ def _save_cached_calendar(dates):
     if not dates:
         return
     p = _trade_calendar_cache_file()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
     payload = {"dates": [d.strftime("%Y%m%d") for d in sorted(dates)]}
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, p)
-    except Exception:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(p, payload, indent=None)
+    except Exception as e:
+        _log.warning("_save_cached_calendar 失败: %s", e, exc_info=True)
 
 
 def get_trade_calendar(end_date=None, refresh_online=True):
@@ -849,7 +1026,7 @@ def get_trade_calendar(end_date=None, refresh_online=True):
     )
     if need_online:
         try:
-            df = ak.tool_trade_date_hist_sina()
+            df = _ak(AK_CALENDAR_FUNCS)
             if df is not None and not df.empty and "trade_date" in df.columns:
                 online = set()
                 for val in df["trade_date"]:
@@ -859,8 +1036,8 @@ def get_trade_calendar(end_date=None, refresh_online=True):
                 if online:
                     dates |= online
                     _save_cached_calendar(dates)
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("get_trade_calendar 失败: %s", e, exc_info=True)
     return sorted(dates)
 
 

@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, err, fmtNum } from '../api'
+import { api, err, fmtNum, oddsLabel } from '../api'
 import { useApp } from '../store'
 import KLineChart from '../components/KLineChart.vue'
 import PoolTable from '../components/PoolTable.vue'
@@ -185,7 +185,10 @@ onMounted(() => {
           <el-descriptions-item label="买点">{{ fmtNum(plan.price) }}</el-descriptions-item>
           <el-descriptions-item label="止损"><span class="down">{{ fmtNum(plan.stop_loss) }}</span></el-descriptions-item>
           <el-descriptions-item label="目标"><span class="up">{{ fmtNum(plan.target_price) }}</span></el-descriptions-item>
-          <el-descriptions-item label="赔率">{{ fmtNum(plan.odds, 2) }}</el-descriptions-item>
+          <el-descriptions-item label="赔率">
+            {{ fmtNum(plan.odds, 2) }}
+            <span v-if="plan.odds_basis" class="muted small">（{{ oddsLabel(plan.odds_basis) }}）</span>
+          </el-descriptions-item>
           <el-descriptions-item label="买分">{{ fmtNum(plan.buy_score, 1) }}</el-descriptions-item>
           <el-descriptions-item label="评分">{{ fmtNum(plan.score, 1) }}</el-descriptions-item>
           <el-descriptions-item label="等级">{{ plan.level || '-' }}</el-descriptions-item>

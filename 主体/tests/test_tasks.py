@@ -253,9 +253,11 @@ def test_task_api_and_sse_replay(client, fake_cmd):
         assert resp.headers["content-type"].startswith("text/event-stream")
         for chunk in resp.iter_bytes():
             text += chunk.decode("utf-8")
-    assert text.rstrip().endswith("event: end\ndata: {}")
+    assert "event: end\ndata: " in text
+    end_payload = json.loads(text.rstrip().split("event: end\ndata: ", 1)[1])
+    assert end_payload["state"] == "done" and end_payload["returncode"] == 0
     datas = [json.loads(l[6:]) for l in text.splitlines()
-             if l.startswith("data: ") and l != "data: {}"]
+             if l.startswith("data: ") and not l.startswith("data: {\"state\"")]
     assert any(e["type"] == "progress" and e["data"]["i"] == 2 for e in datas)
     assert any(e["type"] == "result" for e in datas)
     ids = [l for l in text.splitlines() if l.startswith("id: ")]
@@ -269,9 +271,9 @@ def test_task_api_and_sse_replay(client, fake_cmd):
         for chunk in resp.iter_bytes():
             text2 += chunk.decode("utf-8")
     datas2 = [json.loads(l[6:]) for l in text2.splitlines()
-              if l.startswith("data: ") and l != "data: {}"]
+              if l.startswith("data: ") and not l.startswith("data: {\"state\"")]
     assert datas2 and all(e["seq"] > mid for e in datas2)
-    assert text2.rstrip().endswith("event: end\ndata: {}")
+    assert "event: end\ndata: " in text2
 
     assert client.get("/api/tasks").json()["tasks"][0]["id"] == tid
     assert client.get(f"/api/tasks/{tid}?logs=1").json()["logs"]

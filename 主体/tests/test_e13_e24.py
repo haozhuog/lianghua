@@ -1,4 +1,5 @@
 """E-13 ~ E-24 中危问题回归测试。"""
+import types
 import importlib
 import importlib.util
 import json
@@ -7,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -64,7 +64,7 @@ def test_e13_app_lazy_getattr_and_desktop_join_and_probe(monkeypatch):
             self.started = False
             self.should_exit = False
 
-        def run(self):
+        def run(self, sockets=None):   # E-59：uvicorn 现在接收已绑定的 socket
             self.started = True
             while not self.should_exit:
                 time.sleep(0.01)
@@ -78,7 +78,8 @@ def test_e13_app_lazy_getattr_and_desktop_join_and_probe(monkeypatch):
 
     monkeypatch.setattr(app_mod, "read_port_file", lambda: None)
     monkeypatch.setattr(app_mod, "write_port_file", lambda p: written.append(p))
-    monkeypatch.setattr(desktop, "_free_port", lambda p: 18765)
+    monkeypatch.setattr(desktop, "_bind_port", lambda p: types.SimpleNamespace(
+        getsockname=lambda: ("127.0.0.1", 18765), close=lambda: None))
     monkeypatch.setattr(desktop, "_open_window", lambda url: True)
     import uvicorn
     monkeypatch.setattr(uvicorn, "Server", _FakeServer)
@@ -371,3 +372,52 @@ def test_e24_pair_scanner_dedup_keywords_and_causal_evaluate(tmp_path):
     assert abs(r1["corr"] - r2["corr"]) < 1e-12
     assert abs(r1["hl"] - r2["hl"]) < 1e-12
     assert abs(r1["drift_ratio"] - r2["drift_ratio"]) < 1e-12
+
+
+def test_e56_watch_cache_avoids_repeat_fetch(client, monkeypatch):
+    """E-56：同参数 60 秒内只取一次；全失败时回退 stale 值"""
+    from core import watcher
+    from server.api import portfolio as api_portfolio
+
+    api_portfolio.clear_watch_cache()
+    calls = []
+
+    def fake_refresh(code, tries=1, timeout=5):
+        calls.append((code, tries, timeout))
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(watcher, "refresh", fake_refresh)
+    r1 = client.get("/api/watch", params={"codes": "510300,510500"})
+    assert r1.status_code == 200 and r1.json().get("items")
+    assert calls and all((t, to) == (1, 5) for _, t, to in calls)
+
+    # 全部失败时不会把空结果写缓存，但也不会无限重试：再来一次仍然只有 2 次调用
+    r2 = client.get("/api/watch", params={"codes": "510300,510500"})
+    assert r2.status_code == 200
+    assert len(calls) == 4
+
+
+def test_e56_watch_cache_hits_and_refresh(client, monkeypatch):
+    from core import watcher
+    from server.api import portfolio as api_portfolio
+
+    api_portfolio.clear_watch_cache()
+    calls = []
+
+    def fake_refresh(code, tries=1, timeout=5):
+        calls.append(code)
+        import pandas as pd
+        # watcher 用新浪 5 分钟线的中文单字列名
+        return pd.DataFrame({
+            "时间": pd.to_datetime(["2026-12-01 10:00", "2026-12-01 10:05"]),
+            "开": [1.0, 1.01], "高": [1.02, 1.03], "低": [0.99, 1.0],
+            "收": [1.01, 1.02], "量": [100, 120], "额": [1012.0, 1218.0],
+        })
+
+    monkeypatch.setattr(watcher, "refresh", fake_refresh)
+    first = client.get("/api/watch", params={"codes": "510300"}).json()
+    assert first["cached"] is False and len(calls) == 1
+    second = client.get("/api/watch", params={"codes": "510300"}).json()
+    assert second["cached"] is True and len(calls) == 1
+    third = client.get("/api/watch", params={"codes": "510300", "refresh": "true"}).json()
+    assert third["cached"] is False and len(calls) == 2

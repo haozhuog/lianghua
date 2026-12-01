@@ -53,8 +53,11 @@ def load_app_config():
             user = json.load(f)
         if isinstance(user, dict):
             cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
-    except Exception:
-        pass
+    except FileNotFoundError:
+        pass          # 首次运行/便携版没有配置文件是常态，不算异常
+    except Exception as e:
+        # E-49：配置读不出来就用默认值，但必须留痕（否则用户改了配置却「没生效」无从查）
+        print(f"[配置] 读取 {config_file()} 失败，已回退默认值: {e}")
     try:
         port = int(cfg.get("port") or DEFAULTS["port"])
     except (TypeError, ValueError):
@@ -99,11 +102,26 @@ def _locked_config(lock_name):
                 pass
 
 
-def _atomic_write_json(path, data):
+def _atomic_write_json(path, data, mode=None):
+    try:
+        from core.atomic_io import atomic_write_json
+        atomic_write_json(path, data, indent=2, mode=mode)
+        return
+    except ImportError:
+        pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        if mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        else:
+            f = open(tmp, "w", encoding="utf-8")
+        with f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
     except Exception:
@@ -145,17 +163,24 @@ def secret_file():
 
 
 def read_secret():
+    path = secret_file()
     try:
-        with open(secret_file(), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
         return d if isinstance(d, dict) else {}
-    except Exception:
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"[警告] 读取 {path} 失败（{e}），暂按空配置处理")
         return {}
 
 
 def write_secret(data):
-    """整文件加锁写入 secret.json（唯一临时文件 + 原子替换）。只允许写默认位置，不碰环境变量/旧位置。"""
+    """整文件加锁写入 secret.json（唯一临时文件 + 原子替换）。只允许写默认位置，不碰环境变量/旧位置。
+
+    E-61：secret.json 含推送 token，临时文件创建时即设为 0600，防止替换前瞬间被同机用户读到。
+    """
     path = os.path.join(config_dir(), "secret.json")
     with _locked_config(".secret.lock"):
-        _atomic_write_json(path, data)
+        _atomic_write_json(path, data, mode=(None if os.name == "nt" else 0o600))
     return path

@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, err, fmtSize, fmtTime } from '../api'
+import { api, err, fmtSize, fmtTime, ODDS_LABELS } from '../api'
 import { useApp } from '../store'
 import KLineChart from '../components/KLineChart.vue'
 
@@ -158,7 +158,8 @@ onMounted(load)
     <el-dialog v-model="klineOpen" :title="`${kline?.name || ''} ${kline?.code || ''}`" width="82%" top="4vh" destroy-on-close>
       <KLineChart v-if="kline" :k="kline" :height="520" />
       <div v-if="kline?.plan" class="dim" style="margin-top: 6px">
-        买点 {{ kline.plan.price }} · 止损 {{ kline.plan.stop_loss }} · 目标 {{ kline.plan.target_price }} · 赔率 {{ kline.plan.odds }}
+        买点 {{ kline.plan.price }} · 止损 {{ kline.plan.stop_loss }} · 目标 {{ kline.plan.target_price }} · 赔率 {{ kline.plan.odds == null ? '-' : Number(kline.plan.odds).toFixed(2) }}
+        <span v-if="kline.plan.odds_basis" class="muted small">（{{ ODDS_LABELS[kline.plan.odds_basis] || kline.plan.odds_basis }}）</span>
       </div>
     </el-dialog>
 

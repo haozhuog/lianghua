@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { fmtNum } from '../api'
+import { fmtNum, oddsLabel } from '../api'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -37,7 +37,9 @@ function levelType(lv) {
       <template #default="{ row }"><span class="up">{{ fmtNum(row.target_price) }}</span></template>
     </el-table-column>
     <el-table-column label="赔率" width="48" align="right">
-      <template #default="{ row }">{{ row.odds == null ? '-' : Number(row.odds).toFixed(2) }}</template>
+      <template #default="{ row }">
+        <span :title="oddsLabel(row.odds_basis)">{{ row.odds == null ? '-' : Number(row.odds).toFixed(2) }}</span>
+      </template>
     </el-table-column>
     <template v-if="kind === 'rec'">
       <el-table-column label="评分" width="48" align="right">

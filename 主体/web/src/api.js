@@ -1,5 +1,33 @@
-async function request(method, url, body) {
+// E-55：写接口需要 X-CSRF-Token。启动时向 /api/csrf 取一次并缓存；
+// token 失效（403）时单飞重新取一次再重试，避免并发请求同时打爆 /api/csrf。
+let csrfToken = ''
+let csrfPromise = null
+
+async function ensureCsrf(force = false) {
+  if (!force && csrfToken) return csrfToken
+  if (!csrfPromise) {
+    if (force) csrfToken = ''
+    csrfPromise = fetch('/api/csrf', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        csrfToken = (d && d.csrf) || ''
+        return csrfToken
+      })
+      .catch(() => '')
+      .finally(() => {
+        csrfPromise = null
+      })
+  }
+  return csrfPromise
+}
+
+async function request(method, url, body, retried = false) {
   const opt = { method, headers: { 'Content-Type': 'application/json' } }
+  let usedToken = ''
+  if (method !== 'GET' && method !== 'HEAD') {
+    usedToken = await ensureCsrf()
+    if (usedToken) opt.headers['X-CSRF-Token'] = usedToken
+  }
   if (body !== undefined) opt.body = JSON.stringify(body)
   const r = await fetch(url, opt)
   const text = await r.text()
@@ -10,6 +38,11 @@ async function request(method, url, body) {
     data = text
   }
   if (!r.ok) {
+    // token 过期（服务重启）→ 单飞刷新一次再重试
+    if (r.status === 403 && !retried && /CSRF/i.test(String((data && data.detail) || ''))) {
+      await ensureCsrf(!csrfToken || csrfToken === usedToken)
+      return request(method, url, body, true)
+    }
     const msg = (data && data.detail) || (typeof data === 'string' && data) || `HTTP ${r.status}`
     const e = new Error(msg)
     e.status = r.status
@@ -40,10 +73,16 @@ export function connectEvents(taskId, { onEvent, onEnd, onError }) {
       console.warn('bad event', e.data, err)
     }
   }
-  es.addEventListener('end', () => {
+  es.addEventListener('end', (e) => {
     failures = 0
     es.close()
-    onEnd && onEnd()
+    let payload = null
+    try {
+      payload = e && e.data ? JSON.parse(e.data) : null
+    } catch {
+      payload = null
+    }
+    onEnd && onEnd(payload)
   })
   es.onerror = (e) => {
     failures += 1
@@ -87,4 +126,14 @@ export function today() {
 
 export function err(e) {
   return e?.response?.data?.detail || e?.message || String(e)
+}
+
+// E-53：赔率有两套口径，展示时标出来，避免把策略1/策略2 的赔率混着比
+export const ODDS_LABELS = {
+  s1_2atr_stop_4atr_target: '策略1 · 2ATR止损/4ATR目标',
+  s2_atr_clamped_net: '策略2 · 扣双边佣金',
+}
+
+export function oddsLabel(basis) {
+  return ODDS_LABELS[basis] || basis || ''
 }

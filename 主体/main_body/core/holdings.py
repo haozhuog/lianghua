@@ -28,19 +28,26 @@
     启动.bat tools/holdings.py --sell 560860 --price 1.16 --date 2026-11-26
     启动.bat tools/holdings.py --check             # 逐只跑离场判定
 """
+import contextlib
+import copy
 import datetime as dt
 import json
 import math
 import os
 import re
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
+import numpy as np
 
 from config import settings as cfg
 from core import strategy2 as s2
+from core.logging_setup import get_logger as _get_logger
+
+_log = _get_logger(__name__)
 
 DIR = os.path.join(getattr(cfg, "DATA_DIR", "data"), "holdings")
 _INIT_FILE = os.path.join(DIR, "holdings.json")
@@ -73,24 +80,106 @@ def _parse_day(day):
         raise ValueError(f"无效日期: {day}") from e
 
 
+# ============ 并发保护（E-41）============
+# 台账是「读 - 改 - 写」，两个入口（CLI / server API / 定时任务）同时操作会互相覆盖。
+# 进程内用 RLock，跨进程用同目录锁文件（POSIX flock / Windows msvcrt.locking）。
+_LOCK = threading.RLock()
+_LOCK_DEPTH = 0
+_LOCK_FD = None
+
+
+def _lock_file():
+    return os.path.join(os.path.dirname(os.path.abspath(_file())), ".holdings.lock")
+
+
+def _try_lock_fd(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (OSError, PermissionError):
+        return False
+
+
+def _unlock_fd(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except (OSError, PermissionError):
+        pass
+
+
+@contextlib.contextmanager
+def ledger_lock(timeout=10.0):
+    """台账互斥：进程内 RLock + 跨进程锁文件；超时抛 TimeoutError"""
+    global _LOCK_DEPTH, _LOCK_FD
+    if not _LOCK.acquire(timeout=timeout):
+        raise TimeoutError("台账被占用（等待 %.0fs 超时）" % timeout)
+    try:
+        if _LOCK_DEPTH == 0:
+            p = _lock_file()
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                import time as _t
+                deadline = _t.time() + timeout
+                while not _try_lock_fd(fd):
+                    if _t.time() >= deadline:
+                        raise TimeoutError("台账文件被其他进程占用")
+                    _t.sleep(0.05)
+                _LOCK_FD = fd
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        _LOCK_DEPTH += 1
+        try:
+            yield
+        finally:
+            _LOCK_DEPTH -= 1
+            if _LOCK_DEPTH == 0 and _LOCK_FD is not None:
+                _unlock_fd(_LOCK_FD)
+                try:
+                    os.close(_LOCK_FD)
+                except OSError:
+                    pass
+                _LOCK_FD = None
+    finally:
+        _LOCK.release()
+
+
 # ============ 台账读写 ============
-def _load(path):
+def _load(path, strict=False):
     if not os.path.exists(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
+        if not isinstance(d, dict):
+            raise ValueError("台账 JSON 根对象必须是 dict")
+        return d
+    except Exception as e:
+        _log.warning("读取台账失败 %s: %s", path, e, exc_info=True)
+        if strict:
+            raise ValueError(f"台账文件损坏，拒绝覆盖: {path}") from e
         return {}
 
 
 def _save(path, d):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    from core.atomic_io import atomic_write_json
+    atomic_write_json(path, d, indent=2)
 
 
 def load_holdings():
@@ -99,6 +188,12 @@ def load_holdings():
 
 def load_closed():
     return _load(_closed_file())
+
+
+def load_snapshot():
+    """在台账锁保护下读取一致性快照，避免并发卖出读到半写状态。"""
+    with ledger_lock():
+        return _load(_file()), _load(_closed_file())
 
 
 # ============ 买卖登记 ============
@@ -132,17 +227,21 @@ def buy(code, price, shares, day=None, note="", name="", plan=None):
         return False, "plan 必须是字典"
 
     file_path = _file()
-    d = _load(file_path)
-    if code in d and d[code].get("status") == "holding":
-        return False, "%s 已在持仓中，先 --sell 再买" % code
-    d[code] = {
-        "code": code, "name": name or code,
-        "buy_price": round(px, 3), "buy_date": day,
-        "shares": sh, "notes": note, "status": "holding",
-        "plan": plan or {},
-        "added_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    _save(file_path, d)
+    try:
+        with ledger_lock():
+            d = _load(file_path, strict=True)
+            if code in d and d[code].get("status") == "holding":
+                return False, "%s 已在持仓中，先 --sell 再买" % code
+            d[code] = {
+                "code": code, "name": name or code,
+                "buy_price": round(px, 3), "buy_date": day,
+                "shares": sh, "notes": note, "status": "holding",
+                "plan": plan or {},
+                "added_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            _save(file_path, d)
+    except (TimeoutError, ValueError) as e:
+        return False, str(e)
     return True, "已登记买入 %s %.3f × %d 股（%s）" % (code, px, sh, day)
 
 
@@ -168,9 +267,20 @@ def sell(code, price=None, day=None, note=""):
 
     file_path = _file()
     closed_path = _closed_file()
-    d = _load(file_path)
-    if code not in d:
-        return False, "%s 不在持仓中" % code
+    try:
+        with ledger_lock():
+            d = _load(file_path, strict=True)
+            if code not in d:
+                return False, "%s 不在持仓中" % code
+            return _sell_locked(code, d, file_path, closed_path, day, sell_px, note)
+    except (TimeoutError, ValueError) as e:
+        return False, str(e)
+
+
+def _sell_locked(code, d, file_path, closed_path, day, sell_px, note):
+    """调用方必须已持有 ledger_lock：持仓 → closed 的两步落盘在同一把锁里（E-41）"""
+    d_before = copy.deepcopy(d)
+    c = _load(closed_path, strict=True)
     h = d.pop(code)
     h["status"] = "closed"
     h["sell_date"] = day
@@ -179,6 +289,21 @@ def sell(code, price=None, day=None, note=""):
     if sell_px is not None:
         buy_px = float(h.get("buy_price") or 0)
         sh = int(h.get("shares") or 0)
+        split_ratio = 1.0
+        try:
+            from core import data_processor as dp
+            df = dp.load_local_data(code)
+            if df is not None and not getattr(df, "empty", True):
+                f_buy = _split_factor_on(df, str(h.get("buy_date") or "")[:10])
+                f_sell = _split_factor_on(df, day)
+                if f_sell > 0 and f_buy > 0:
+                    split_ratio = f_buy / f_sell
+        except Exception as e:
+            _log.warning("_sell_locked 折算检查失败 %s: %s", code, e, exc_info=True)
+        if abs(split_ratio - 1.0) > 1e-6 and split_ratio > 0:
+            buy_px = buy_px * split_ratio
+            sh = max(1, int(round(sh / split_ratio)))
+            h["split_factor"] = round(split_ratio, 6)
         cost = buy_px * sh
         gain = (sell_px - buy_px) * sh
         fee = (max(cost * s2.FEE_RATE, s2.MIN_FEE) + max(sell_px * sh * s2.FEE_RATE, s2.MIN_FEE)) if sh > 0 else 0.0
@@ -186,8 +311,6 @@ def sell(code, price=None, day=None, note=""):
         # 口径统一：pnl_amount 已扣双边佣金，pnl_pct 也要扣，否则两个数对不上
         h["pnl_pct"] = round((gain - fee) / cost * 100, 3) if cost > 0 else None
         h["pnl_pct_gross"] = round((sell_px / buy_px - 1) * 100, 3) if buy_px > 0 else None
-    _save(file_path, d)
-    c = _load(closed_path)
     base_key = f"{code}@{h['buy_date']}"
     key = base_key
     seq = 2
@@ -195,7 +318,15 @@ def sell(code, price=None, day=None, note=""):
         key = f"{base_key}#{seq}"
         seq += 1
     c[key] = h
-    _save(closed_path, c)
+    _save(file_path, d)
+    try:
+        _save(closed_path, c)
+    except Exception:
+        try:
+            _save(file_path, d_before)
+        except Exception as rollback_err:
+            _log.error("_sell_locked 回滚 holdings 失败 %s: %s", code, rollback_err, exc_info=True)
+        raise
     return True, "已登记卖出 %s（%s）%s" % (
         code, day, ("%.3f" % sell_px) if sell_px is not None else "未填价格")
 
@@ -216,6 +347,73 @@ def _trading_days_since(df, buy_day):
     return int((d > buy_day).sum())
 
 
+def _split_factor_on(df, day):
+    """返回该日期之后（不含当日）发生的份额折算累计因子。
+
+    折算前价格 × 因子 ≈ 折算后价格。没有折算返回 1.0。
+    因子取自 data_processor.split_factors（只在原始收盘同步跳变时才认）。
+    """
+    if df is None or getattr(df, "empty", True):
+        return 1.0
+    try:
+        from core.data_processor import split_factors
+    except Exception:
+        return 1.0
+    try:
+        factors = split_factors(df)
+    except Exception:
+        return 1.0
+    # split_factors 返回的已经是「从该折算日往后乘」的累计因子，
+    # 所以只需取买入日之后的**第一个**折算日的因子，不能把所有项连乘
+    # （连乘会把两次折算的累计因子重复计算，实测 0.1192 × 0.4884 → 0.0582）。
+    later = sorted(str(d)[:10] for d in factors if str(day)[:10] < str(d)[:10])
+    if not later:
+        return 1.0
+    total = float(factors.get(later[0], factors.get(next(d for d in factors if str(d)[:10] == later[0]), 1.0)))
+    return total if total > 0 else 1.0
+
+
+def _rescale_plan(plan, factor):
+    """把建仓时锁定的价格类字段折算到当前口径（其他字段原样保留）"""
+    if not plan or factor == 1.0:
+        return plan
+    out = dict(plan)
+    for k in ("stop", "target", "be_trigger", "be_price", "entry", "abandon_open"):
+        v = out.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            out[k] = round(float(v) * factor, 3)
+    return out
+
+
+def _raw_in_current_scale(df):
+    """把「原始收盘」换算到当前口径（折算前的价格 × 累计因子）。
+
+    份额折算日之前的价格单位不同（4:1 折算就是 4 倍），直接跨折算日比较
+    裸价、算 MA20、算收益都是错的。这里把折算前段的裸价乘上累计因子，
+    使整条裸价序列与最新交易日同口径（份额未反向缩放，只用于比价）。
+    """
+    raw = pd.to_numeric(df["原始收盘"], errors="coerce")
+    if getattr(df, "empty", True) or "日期" not in df.columns:
+        return raw
+    try:
+        from core.data_processor import split_factors
+        factors = split_factors(df)
+    except Exception:
+        factors = {}
+    if not factors:
+        return raw
+    days = df["日期"].astype(str).str[:10].to_numpy()
+    split_days = np.array(sorted(str(d)[:10] for d in factors), dtype="U10")
+    split_cum = np.array([float(factors[d]) for d in split_days], dtype=float)
+    # 已发生的折算个数 pos：0 表示还没折算过（无需换算），
+    # j 表示该行之后还有 j 次折算 —— 直接取 split_cum[j]（已是累计值）。
+    pos = np.searchsorted(split_days, days, side="right")
+    scale = np.ones(len(df), dtype=float)
+    has = pos < len(split_days)
+    scale[has] = split_cum[pos[has]]
+    return raw * pd.Series(scale, index=df.index, dtype=float)
+
+
 def _with_raw_prices(ind):
     """把后复权指标表还原到裸价口径。
 
@@ -223,11 +421,12 @@ def _with_raw_prices(ind):
     CSV 存的是后复权价（hfq = 裸价 + 累计分红）。高分红 ETF 两者能差 80%，
     直接比较会把止损/目标/保本线全部判错。这里统一按
     offset = 收盘 - 原始收盘 还原，MA20 同减；ATR 是价差，加法复权下不变。
+    折算日前后裸价单位不同的，换算到当前口径再算 offset，避免断层。
     """
     ind = ind.copy()
     close = pd.to_numeric(ind["收盘"], errors="coerce")
     if "原始收盘" in ind.columns:
-        raw = pd.to_numeric(ind["原始收盘"], errors="coerce")
+        raw = _raw_in_current_scale(ind)
         raw = raw.where(raw > 0, close)
     else:
         raw = close.copy()
@@ -235,6 +434,77 @@ def _with_raw_prices(ind):
     ind["_偏移"] = close - raw
     ind["_MA20裸"] = pd.to_numeric(ind["MA20"], errors="coerce") - ind["_偏移"]
     return ind
+
+
+def resolve_levels(plan, buy_price, shares, atr_entry, ma20_entry):
+    """把「建仓时锁定的计划」解析成 止损/目标/保本/时间止损（E-66 抽出的纯函数）
+
+    优先级：台账里锁定的 plan（backtest 与 make_plan 同源）-> 按 strategy2 常量重算。
+    这样同一个仓位在 backtest / make_plan / 持仓台账 三处的口径完全一致。
+    """
+    plan = plan or {}
+    if plan.get("stop"):
+        stop = float(plan["stop"])
+    else:
+        dist = min(max(s2.STOP_ATR * atr_entry, buy_price * s2.STOP_MIN_PCT / 100.0),
+                   buy_price * s2.STOP_MAX_PCT / 100.0)
+        stop = round(buy_price - dist, 3)
+    if plan.get("target"):
+        target = float(plan["target"])
+    else:
+        target = round(min(ma20_entry, buy_price + s2.TARGET_ATR * atr_entry,
+                           buy_price * (1 + s2.TARGET_MAX_PCT / 100.0)), 3)
+    be_trigger = plan.get("be_trigger") or round(buy_price + s2.BE_ATR * atr_entry, 3)
+    be_price = plan.get("be_price")
+    fee_warn = ""
+    if not be_price:
+        amt = buy_price * shares
+        bf = max(amt * s2.FEE_RATE, s2.MIN_FEE)
+        sf = max(buy_price * shares * s2.FEE_RATE, s2.MIN_FEE)
+        be_price = round((buy_price + (bf + sf) / shares) if shares else buy_price, 3)
+        # 仓位过小：最低佣金 5 元把成本抬得太高，保本线会失真
+        if shares and (bf + sf) / shares / buy_price > 0.02:
+            fee_warn = "仓位偏小（%d 股 %.0f 元），双边佣金 %.0f 元占 %.1f%%，保本线被抬高" % (
+                shares, amt, bf + sf, (bf + sf) / amt * 100)
+    return {
+        "stop": stop, "target": target, "be_trigger": be_trigger,
+        "be_price": float(be_price), "fee_warn": fee_warn,
+        "time_stop_days": int(plan.get("time_stop_days") or s2.TIME_STOP_DAYS),
+        "abandon_open": plan.get("abandon_open") or target,
+    }
+
+
+def judge(pnl_pct, price, ma20_raw, stop, target, eff_stop,
+          hold_days, time_stop_days, be_trigger=None):
+    """逐条离场判定（E-66 抽出的纯函数），返回 (sigs, verdict, level)"""
+    sigs = []
+    if price <= stop:
+        sigs.append(("止损", "收盘 %.3f ≤ 止损 %.3f" % (price, stop)))
+    if price <= eff_stop and not (price <= stop):
+        detail = ("曾到保本线 %.3f，收盘 %.3f 回落至成本 %.3f"
+                  % (be_trigger, price, eff_stop)) if be_trigger else (
+                  "收盘 %.3f 回落至成本 %.3f" % (price, eff_stop))
+        sigs.append(("保本离场", detail))
+    if price >= target:
+        sigs.append(("回归到位", "收盘 %.3f ≥ 目标 %.3f（买入时 MA20）" % (price, target)))
+    if hold_days >= time_stop_days:
+        sigs.append(("时间止损", "已持有 %d 个交易日（上限 %d）" % (hold_days, time_stop_days)))
+
+    if any(x[0] == "止损" for x in sigs):
+        verdict, level = "★★★ 跌破止损，按规则卖出", 3
+    elif any(x[0] == "保本离场" for x in sigs):
+        verdict, level = "★★★ 回落至成本，保本离场", 3
+    elif any(x[0] == "回归到位" for x in sigs):
+        verdict, level = "★★★ 已到目标（MA20），止盈卖出", 3
+    elif any(x[0] == "时间止损" for x in sigs):
+        verdict, level = "★★★ 到时间上限，了结", 3
+    elif pnl_pct <= -2.0:
+        verdict, level = "★★ 浮亏 %.2f%%，接近止损，盯紧" % pnl_pct, 2
+    elif price < float(ma20_raw) and pnl_pct < 0:
+        verdict, level = "★ 跌破 MA20 且浮亏，转弱观察", 1
+    else:
+        verdict, level = "持有观察", 0
+    return sigs, verdict, level
 
 
 def check_one(code, h, data_dict):
@@ -245,6 +515,8 @@ def check_one(code, h, data_dict):
     if len(df) < 60:
         return {"code": code, "error": "%s 历史不足 60 天" % code}
 
+    from core import data_processor as dp
+    df = dp.fix_breaks(df)
     ind = _with_raw_prices(s2.add_indicators(df))
     row = ind.iloc[-1]
     price = float(row["_裸收"])
@@ -261,6 +533,16 @@ def check_one(code, h, data_dict):
     if shares <= 0:
         return {"code": code, "error": "%s 持仓份额无效（<=0）" % code}
 
+    # 份额折算：台账里的成交价/计划是折算前口径，统一换算到当前口径
+    split_factor = _split_factor_on(df, buy_day)
+    reshaped = False
+    if split_factor != 1.0:
+        buy_price = buy_price * split_factor
+        shares = int(round(shares / split_factor))
+        if shares <= 0:
+            return {"code": code, "error": "%s 折算后持仓不足 1 份" % code}
+        reshaped = True
+
     # 基准锁定买入当日（与 strategy2.make_plan 一致）
     row_buy = _row_on(ind, buy_day)
     atr_entry = float(row_buy["ATR"]) if (row_buy is not None and pd.notna(row_buy["ATR"])
@@ -268,74 +550,35 @@ def check_one(code, h, data_dict):
     ma20_entry = float(row_buy["_MA20裸"]) if (row_buy is not None and pd.notna(row_buy["_MA20裸"])
                                               and row_buy["_MA20裸"] > 0) else float(row["_MA20裸"])
 
-    plan = h.get("plan") or {}
-    # 止损：优先用建仓时锁定的，否则按买入日 ATR 重算
-    if plan.get("stop"):
-        stop = float(plan["stop"])
-    else:
-        dist = min(max(s2.STOP_ATR * atr_entry, buy_price * s2.STOP_MIN_PCT / 100.0),
-                   buy_price * s2.STOP_MAX_PCT / 100.0)
-        stop = round(buy_price - dist, 3)
-    # 目标：优先锁定值
-    if plan.get("target"):
-        target = float(plan["target"])
-    else:
-        target = round(min(ma20_entry, buy_price + s2.TARGET_ATR * atr_entry,
-                           buy_price * (1 + s2.TARGET_MAX_PCT / 100.0)), 3)
-    # 保本
-    be_trigger = plan.get("be_trigger") or round(buy_price + s2.BE_ATR * atr_entry, 3)
-    be_price = plan.get("be_price")
-    fee_warn = ""
-    if not be_price:
-        amt = buy_price * shares
-        bf = max(amt * s2.FEE_RATE, s2.MIN_FEE)
-        sf = max(buy_price * shares * s2.FEE_RATE, s2.MIN_FEE)
-        be_price = round((buy_price + (bf + sf) / shares) if shares else buy_price, 3)
-        # 仓位过小：最低佣金 5 元把成本抬得太高，保本线会失真
-        if shares and (bf + sf) / shares / buy_price > 0.02:
-            fee_warn = "仓位偏小（%d 股 %.0f 元），双边佣金 %.0f 元占 %.1f%%，保本线被抬高" % (
-                shares, amt, bf + sf, (bf + sf) / amt * 100)
-    time_stop_days = int(plan.get("time_stop_days") or s2.TIME_STOP_DAYS)
+    plan = _rescale_plan(h.get("plan") or {}, split_factor)
+    lv = resolve_levels(plan, buy_price, shares, atr_entry, ma20_entry)
+    stop, target = lv["stop"], lv["target"]
+    be_trigger, be_price = lv["be_trigger"], lv["be_price"]
+    fee_warn = lv["fee_warn"]
+    time_stop_days = lv["time_stop_days"]
 
     hold_days = _trading_days_since(ind, buy_day)
     pnl_pct = (price / buy_price - 1) * 100
     pnl_amount = (price - buy_price) * shares
 
-    # ---- 逐条判定（全部按收盘价）----
-    sigs = []
-    if price <= stop:
-        sigs.append(("止损", "收盘 %.3f ≤ 止损 %.3f" % (price, stop)))
+    # 放弃线：次日开盘 ≥ 目标（或 plan.abandon_open）本就不该买
+    abandon_open = lv["abandon_open"]
+    warn = ""
+    if abandon_open and buy_price >= float(abandon_open) - 1e-9:
+        warn = ("买入价 %.3f 已≥放弃线 %.3f：按策略2 次日开盘达到目标应放弃买入，"
+                "这笔仓位建议尽快了结" % (buy_price, float(abandon_open)))
+
     # 保本：曾触发过保本线上方，则止损上移到成本价
-    be_hit = False
     be_usable = bool(be_price and float(be_price) < target)   # 成本价高于目标时保本无意义
     after = ind[ind["日期"].astype(str).str[:10] >= buy_day]
-    if be_usable and not after.empty:
-        be_hit = bool((after["_裸收"].astype(float) >= be_trigger).any())
+    be_hit = bool(be_usable and not after.empty
+                  and (after["_裸收"].astype(float) >= be_trigger).any())
     eff_stop = stop
-    if be_hit and be_usable and be_price and be_price > stop:
+    if be_hit and be_usable and be_price > stop:
         eff_stop = float(be_price)
-        if price <= eff_stop and not (price <= stop):
-            sigs.append(("保本离场", "曾到保本线 %.3f，收盘 %.3f 回落至成本 %.3f"
-                         % (be_trigger, price, eff_stop)))
-    if price >= target:
-        sigs.append(("回归到位", "收盘 %.3f ≥ 目标 %.3f（买入时 MA20）" % (price, target)))
-    if hold_days >= time_stop_days:
-        sigs.append(("时间止损", "已持有 %d 个交易日（上限 %d）" % (hold_days, time_stop_days)))
 
-    if any(s[0] == "止损" for s in sigs):
-        verdict, level = "★★★ 跌破止损，按规则卖出", 3
-    elif any(s[0] == "保本离场" for s in sigs):
-        verdict, level = "★★★ 回落至成本，保本离场", 3
-    elif any(s[0] == "回归到位" for s in sigs):
-        verdict, level = "★★★ 已到目标（MA20），止盈卖出", 3
-    elif any(s[0] == "时间止损" for s in sigs):
-        verdict, level = "★★★ 到时间上限，了结", 3
-    elif pnl_pct <= -2.0:
-        verdict, level = "★★ 浮亏 %.2f%%，接近止损，盯紧" % pnl_pct, 2
-    elif price < float(row["_MA20裸"]) and pnl_pct < 0:
-        verdict, level = "★ 跌破 MA20 且浮亏，转弱观察", 1
-    else:
-        verdict, level = "持有观察", 0
+    sigs, verdict, level = judge(pnl_pct, price, row["_MA20裸"], stop, target, eff_stop,
+                                hold_days, time_stop_days, be_trigger)
 
     return {
         "code": code, "name": h.get("name") or code,
@@ -351,6 +594,9 @@ def check_one(code, h, data_dict):
         "dist_target": round((target / price - 1) * 100, 2),
         "time_left": max(0, time_stop_days - hold_days),
         "signals": sigs, "verdict": verdict, "level": level,
+        "abandon_open": round(float(abandon_open), 3) if abandon_open else None,
+        "abandon_warn": warn,
+        "split_factor": split_factor, "reshaped": reshaped,
     }
 
 
@@ -393,6 +639,10 @@ def format_one(r):
     L.append("  目标 %.3f（距 %+.2f%%）   保本线 %.3f → 成本 %.3f" % (
         r["target"], r["dist_target"], r["be_trigger"], r["be_price"]))
     L.append("  时间止损还剩 %d 个交易日" % r["time_left"])
+    if r.get("reshaped"):
+        L.append("  份额折算 ×%.4f：买入价/止损/目标/保本已换算到当前口径" % r["split_factor"])
+    if r.get("abandon_warn"):
+        L.append("  !! " + r["abandon_warn"])
     if r.get("fee_warn"):
         L.append("  !! " + r["fee_warn"])
     if r["signals"]:

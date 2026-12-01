@@ -20,10 +20,19 @@ import traceback
 
 from config import settings as cfg
 
+try:                                    # E-49：job 子进程也可能在无 core 的环境（打包）里跑
+    from core.logging_setup import get_logger as _get_logger
+    _log = _get_logger("job")
+except Exception:                       # pragma: no cover - 兜底
+    import logging as _logging
+    _log = _logging.getLogger("job")
+
 LOCK_EXEMPT_JOBS = frozenset({"watch_loop"})
 _JOB_LOCK_THREAD_LOCK = threading.Lock()
+# 重入只能同线程：记持有者线程 id + depth，别的线程即使在本进程内也要真去抢文件锁
 _JOB_LOCK_DEPTH = 0
 _JOB_LOCK_PATH = None
+_JOB_LOCK_OWNER = None
 
 
 def _job_lock_file():
@@ -55,12 +64,11 @@ def _unlock_fd(fd):
 
 
 def peek_job_lock():
-    """非阻塞探测当前是否有跨进程任务持有 .job.lock（本进程已持有时返回 False）。"""
-    global _JOB_LOCK_DEPTH
-    with _JOB_LOCK_THREAD_LOCK:
-        if _JOB_LOCK_DEPTH > 0:
-            return False
+    """非阻塞探测当前是否有跨进程任务持有 .job.lock。"""
     p = _job_lock_file()
+    with _JOB_LOCK_THREAD_LOCK:
+        if _JOB_LOCK_DEPTH > 0 and _JOB_LOCK_OWNER == threading.get_ident() and _JOB_LOCK_PATH == os.path.abspath(p):
+            return False
     if not os.path.exists(p):
         return False
     fd = None
@@ -84,15 +92,17 @@ def peek_job_lock():
 @contextlib.contextmanager
 def job_process_lock(job_name="", blocking=True, log=None, poll_interval=0.25):
     """跨进程批处理文件锁：阻止计划任务 --job daily 与界面触发的任务并发读写磁盘。"""
-    global _JOB_LOCK_DEPTH, _JOB_LOCK_PATH
+    global _JOB_LOCK_DEPTH, _JOB_LOCK_PATH, _JOB_LOCK_OWNER
     if job_name in LOCK_EXEMPT_JOBS:
         yield
         return
     p = _job_lock_file()
     os.makedirs(os.path.dirname(p), exist_ok=True)
+    me = threading.get_ident()
 
     with _JOB_LOCK_THREAD_LOCK:
-        if _JOB_LOCK_DEPTH > 0 and _JOB_LOCK_PATH == os.path.abspath(p):
+        # 只有「同一线程、同一个锁文件」才算重入；别的线程必须重新抢文件锁
+        if _JOB_LOCK_DEPTH > 0 and _JOB_LOCK_OWNER == me and _JOB_LOCK_PATH == os.path.abspath(p):
             _JOB_LOCK_DEPTH += 1
             reentrant = True
         else:
@@ -103,25 +113,26 @@ def job_process_lock(job_name="", blocking=True, log=None, poll_interval=0.25):
             yield
         finally:
             with _JOB_LOCK_THREAD_LOCK:
-                _JOB_LOCK_DEPTH -= 1
+                _JOB_LOCK_DEPTH = max(0, _JOB_LOCK_DEPTH - 1)
                 if _JOB_LOCK_DEPTH == 0:
                     _JOB_LOCK_PATH = None
+                    _JOB_LOCK_OWNER = None
         return
 
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
-    if os.fstat(fd).st_size == 0:
-        os.write(fd, b" ")
     acquired = False
     warned = False
     try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b" ")
         while True:
             try:
                 _try_lock_fd(fd)
                 acquired = True
                 break
-            except OSError:
+            except OSError as e:
                 if not blocking:
-                    raise RuntimeError("已有另一个量化后台任务/计划任务正在运行")
+                    raise RuntimeError("已有另一个量化后台任务/计划任务正在运行") from e
                 if not warned:
                     warned = True
                     msg = "[锁] 检测到另一个后台或计划任务正在运行，等待其释放互斥锁..."
@@ -133,6 +144,7 @@ def job_process_lock(job_name="", blocking=True, log=None, poll_interval=0.25):
         with _JOB_LOCK_THREAD_LOCK:
             _JOB_LOCK_DEPTH += 1
             _JOB_LOCK_PATH = os.path.abspath(p)
+            _JOB_LOCK_OWNER = me
         yield
     finally:
         if acquired:
@@ -140,6 +152,7 @@ def job_process_lock(job_name="", blocking=True, log=None, poll_interval=0.25):
                 _JOB_LOCK_DEPTH = max(0, _JOB_LOCK_DEPTH - 1)
                 if _JOB_LOCK_DEPTH == 0:
                     _JOB_LOCK_PATH = None
+                    _JOB_LOCK_OWNER = None
             try:
                 _unlock_fd(fd)
             except OSError:
@@ -304,8 +317,9 @@ def _bars(df):
             out.append({"t": r["时间"].strftime("%Y-%m-%d %H:%M"),
                         "o": float(r["开"]), "h": float(r["高"]), "l": float(r["低"]),
                         "c": float(r["收"]), "v": float(r["量"])})
-    except Exception:
-        pass
+    except Exception as e:
+        # E-49：K 线解析失败会让前端只看到空图，必须留痕
+        _log.warning("K 线解析失败（已有 %d 根）: %s", len(out), e, exc_info=True)
     return out
 
 
@@ -420,8 +434,9 @@ def job_daily(ctx, args):
                     notifier.send_pushplus_html(
                         f"<h3>量化面板 每日任务失败</h3><pre>{msg}</pre><p>日志: {log_path}</p>",
                         title="量化面板 每日任务失败")
-                except Exception:
-                    pass
+                except Exception as e:
+                    # E-49：失败通知发不出去时至少要写日志，否则用户以为「任务没跑」
+                    _log.warning("每日任务失败通知推送失败: %s", e, exc_info=True)
             else:
                 ctx.log(f"每日任务全部完成，日志: {log_path}")
             result = {"ok": not failed, "failed": failed, "log": log_path}
@@ -472,9 +487,13 @@ def job_git_commit(ctx, args):
 
 
 def job_clear_cache(ctx, args):
-    """同 分析面板.on_clear_cache：保留 forward_records / watch_* / ui_state / server.port / .job.lock / history_*"""
+    """同 分析面板.on_clear_cache：保留 forward_records / watch_* / ui_state / server.port / .job.lock / history_*
+
+    trade_calendar.json 也必须保留：删掉后 get_target_date() 会降级到「工作日推断」，
+    遇节假日会把日期算错（E-36）。
+    """
     keep_files = {"ui_state.json", "forward_records.json", "watch_state.json",
-                  "watch_alert.log", "server.port", ".job.lock"}
+                  "watch_alert.log", "server.port", ".job.lock", "trade_calendar.json"}
     removed = 0
     if os.path.exists(cfg.CACHE_DIR):
         for f in os.listdir(cfg.CACHE_DIR):
@@ -497,7 +516,7 @@ def job_clear_cache(ctx, args):
                                 removed += 1
             except Exception as e:
                 ctx.log(f"跳过 {f}: {e}")
-    ctx.log(f"缓存已清空（{removed} 项；保留前向台账、观察池历史、跟踪状态、ui_state.json、server.port、每日日志）")
+    ctx.log(f"缓存已清空（{removed} 项；保留前向台账、观察池历史、跟踪状态、交易日历、ui_state.json、server.port、每日日志）")
     ctx.result({"ok": True, "removed": removed})
 
 

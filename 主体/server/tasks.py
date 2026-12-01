@@ -110,8 +110,9 @@ class Task:
             return self.state
 
     # ---- 订阅（SSE）----
-    def subscribe(self):
-        q = queue.Queue(maxsize=1000)
+    def subscribe(self, q=None):
+        """注册一个订阅队列（默认为线程安全的 queue.Queue；SSE 传入 asyncio 桥接对象）"""
+        q = q if q is not None else queue.Queue(maxsize=1000)
         with self._lock:
             self._subs.append(q)
         return q
@@ -154,19 +155,32 @@ class TaskManager:
     def create(self, job, args=None, label=None):
         from . import job as jobmod
 
+        # E-58：peek_job_lock 会开锁文件，属于文件 IO，不能放在 self._lock 里做
+        exempt = job in getattr(jobmod, "LOCK_EXEMPT_JOBS", ())
         with self._lock:
             if self._running is not None:
                 raise TaskBusy(self._running)
-            if job not in getattr(jobmod, "LOCK_EXEMPT_JOBS", ()):
-                if jobmod.peek_job_lock():
-                    raise RuntimeError("外部计划任务或后台作业正在运行，请稍后重试")
+        if not exempt and jobmod.peek_job_lock():
+            raise RuntimeError("外部计划任务或后台作业正在运行，请稍后重试")
+        with self._lock:
+            if self._running is not None:
+                raise TaskBusy(self._running)
+            if not exempt and jobmod.peek_job_lock():
+                raise RuntimeError("外部计划任务或后台作业正在运行，请稍后重试")
             t = Task(job, args, label)
             self._tasks[t.id] = t
             self._running = t
             while len(self._tasks) > self.max_history:
                 self._tasks.popitem(last=False)
         t._emit("state", t.snapshot())
-        threading.Thread(target=self._run, args=(t,), name=f"task-{t.id}", daemon=True).start()
+        try:
+            threading.Thread(target=self._run, args=(t,), name=f"task-{t.id}", daemon=True).start()
+        except Exception as e:
+            with self._lock:
+                if self._running is t:
+                    self._running = None
+            t._set_state("error", error=f"启动任务线程失败: {e}")
+            raise
         return t
 
     @staticmethod
@@ -182,6 +196,11 @@ class TaskManager:
             except Exception:
                 try:
                     proc.kill()
+                except Exception:
+                    pass
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
                 except Exception:
                     pass
 
@@ -269,6 +288,14 @@ class TaskManager:
                     self._handle_line(task, line)
         except Exception as e:
             task.log(f"[task] 读取输出中断: {e}")
+        finally:
+            # E-57：子进程/孙进程若继承了 stdout，等待退出期间管道可能一直不关；
+            # 主动关闭读端，避免 for 循环与后续任务被永久阻塞。
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
         rc = proc.wait()
         with task._lock:
             task.returncode = rc

@@ -4,6 +4,10 @@ import traceback
 
 from config import settings as cfg
 
+from core.logging_setup import get_logger as _get_logger
+
+_log = _get_logger(__name__)
+
 
 def run_strategy2(
     strategy_name="策略2",
@@ -77,8 +81,8 @@ def run_strategy2(
     if clean_cache:
         try:
             dp.clean_qfq_cache({s["code"] for s in watch + rec})
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("run_strategy2 失败: %s", e, exc_info=True)
 
     out = {
         "ok": True,

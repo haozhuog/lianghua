@@ -88,21 +88,27 @@ def get_scheduler():
 @router.post("/scheduler")
 def post_scheduler(body: dict = Body(default=None)):
     if not scheduler.supported():
-        raise HTTPException(400, "仅 Windows 支持计划任务（schtasks）")
+        raise HTTPException(400, "当前平台不支持计划任务（可用「保存安装指引」手动配置）")
     time_str = str((body or {}).get("time") or "").strip() or None
     try:
         ok_, msg = scheduler.register(time_str)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     if not ok_:
         raise HTTPException(400, msg)
     return ok(message=msg, scheduler=scheduler.query())
 
 
+@router.get("/scheduler/hint")
+def scheduler_hint():
+    """跨平台安装指引（E-60）：非 Windows 返回 crontab 一行 + 安装命令"""
+    return scheduler.install_hint()
+
+
 @router.delete("/scheduler")
 def delete_scheduler():
     if not scheduler.supported():
-        raise HTTPException(400, "仅 Windows 支持计划任务（schtasks）")
+        raise HTTPException(400, "当前平台不支持计划任务（可用「保存安装指引」手动配置）")
     ok_, msg = scheduler.delete()
     if not ok_:
         raise HTTPException(400, msg)

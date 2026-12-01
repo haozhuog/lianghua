@@ -6,6 +6,7 @@ FastAPI 应用工厂：
 import contextlib
 import json
 import os
+import secrets
 import time
 from urllib.parse import urlsplit
 
@@ -49,8 +50,18 @@ def _extract_origin_host(raw_url):
     return host.lower() if host else None
 
 
+CSRF_HEADER = "x-csrf-token"
+_CSRF_EXEMPT_PATHS = frozenset()
+
+
 class _LocalSecurityMiddleware:
-    """本地服务 Host 与 CSRF 防护（拦截 DNS 重绑定、跨站表单与非 JSON 简单写请求）。"""
+    """本地服务 Host 与 CSRF 防护
+
+    E-55：Host/Origin/Content-Type 只能挡住**浏览器**发起的跨站请求；本机任何进程
+    （另一个脚本、被投毒的 npm 包、恶意浏览器扩展的本地回环请求）都能绕过。
+    启动时生成一次性随机 token（app.state.csrf_token），写请求必须带 `X-CSRF-Token`；
+    GET /api/health 与前端引导用的 /api/csrf 为只读请求，不走写校验。
+    """
 
     def __init__(self, app):
         self.app = app
@@ -60,11 +71,16 @@ class _LocalSecurityMiddleware:
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
+        # Starlette 的 scope["app"] 就是本 ASGI 实例；state 里放着启动时生成的 csrf token
+        app_obj = scope.get("app")
+        app_state = getattr(app_obj, "state", None)
+        csrf_expected = getattr(app_state, "csrf_token", None)
+        allow_testclient = bool(getattr(app_state, "allow_testclient", False))
         client = scope.get("client")
         client_host = client[0] if client else None
 
         host = _extract_host(headers.get("host"))
-        is_testclient = (host == "testserver" and client_host == "testclient")
+        is_testclient = allow_testclient and (host == "testserver" and client_host == "testclient")
         if not is_testclient and host not in _LOCAL_HOSTS:
             resp = JSONResponse({"detail": "Forbidden host"}, status_code=403)
             await resp(scope, receive, send)
@@ -106,6 +122,16 @@ class _LocalSecurityMiddleware:
                 await resp(scope, receive, send)
                 return
 
+            # E-55：token 校验（同源页面通过 /api/csrf 拿到，第三方拿不到）
+            path = scope.get("path") or ""
+            if csrf_expected and path not in _CSRF_EXEMPT_PATHS:
+                token = (headers.get(CSRF_HEADER) or "").strip()
+                if not secrets.compare_digest(token, csrf_expected):
+                    resp = JSONResponse({"detail": "CSRF token 缺失或无效（刷新页面重试）"},
+                                        status_code=403)
+                    await resp(scope, receive, send)
+                    return
+
         await self.app(scope, receive, send)
 
 
@@ -113,11 +139,8 @@ def write_port_file(port):
     if not port:
         return None
     p = paths.port_file()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = f"{p}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"port": port, "pid": os.getpid(), "time": time.time()}, f)
-    os.replace(tmp, p)
+    from main_body.core.atomic_io import atomic_write_json
+    atomic_write_json(p, {"port": port, "pid": os.getpid(), "time": time.time()}, indent=None)
     return p
 
 
@@ -138,11 +161,14 @@ def remove_port_file():
         pass
 
 
-def create_app(static_dir=None):
+def create_app(static_dir=None, allow_testclient=False):
     version = (paths.version_info() or {}).get("version") or "dev"
     app = FastAPI(title="量化面板", version=version, docs_url=None, redoc_url=None,
                   openapi_url=None)
     app.add_middleware(_LocalSecurityMiddleware)
+    # E-55：每次启动随机生成；只在本机回环上服务，token 通过 /api/csrf 下发
+    app.state.csrf_token = secrets.token_urlsafe(32)
+    app.state.allow_testclient = bool(allow_testclient)
     app.state.tasks = TaskManager()
     for r in all_routers():
         app.include_router(r)

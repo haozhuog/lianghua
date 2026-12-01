@@ -34,7 +34,7 @@ async function doBuy() {
     const r = await api.post('/api/holdings/buy', { ...buyForm, price: Number(buyForm.price), shares: Number(buyForm.shares) })
     ElMessage.success(r.msg)
     Object.assign(buyForm, { code: '', price: null, shares: null, note: '', name: '' })
-    await load()
+    await load(true)
   } catch (e) {
     ElMessage.error(err(e))
   }
@@ -47,7 +47,7 @@ async function doSell() {
     const r = await api.post('/api/holdings/sell', body)
     ElMessage.success(r.msg)
     Object.assign(sellForm, { code: '', price: null, note: '' })
-    await load()
+    await load(true)
   } catch (e) {
     ElMessage.error(err(e))
   }
@@ -102,10 +102,10 @@ watch(() => [store.current?.id, store.current?.state], async ([id, state]) => {
   handled = id
   if (state === 'done') ElMessage.success('持仓检查完成')
   else if (state === 'error') ElMessage.error(store.current.error || '见日志')
-  await load()
+  await load(true)
 })
 
-onMounted(() => load())
+onMounted(() => load(true))
 </script>
 
 <template>
@@ -113,7 +113,7 @@ onMounted(() => load())
     <div class="card row">
       <span class="dim">台账 data/holdings/holdings.json · 按策略2 规则用收盘价判定离场</span>
       <span class="grow"></span>
-      <el-button size="small" @click="load()">刷新</el-button>
+      <el-button size="small" @click="load(true)">刷新</el-button>
       <el-button type="primary" size="small" :disabled="store.running" @click="runCheck">
         <el-icon><Refresh /></el-icon> 持仓检查（任务）
       </el-button>

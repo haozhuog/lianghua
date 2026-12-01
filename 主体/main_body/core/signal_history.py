@@ -25,15 +25,21 @@ def get_history_file(strategy_name):
     return os.path.join(cfg.CACHE_DIR, f"history_{safe_name}.json")
 
 
-def load_history(strategy_name):
+def load_history(strategy_name, strict=False):
     path = get_history_file(strategy_name)
     if not os.path.exists(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        if not isinstance(data, dict):
+            raise ValueError("历史信号文件结构不是 JSON 对象")
+        return data
+    except Exception as e:
+        from core.logging_setup import get_logger
+        get_logger(__name__).warning("load_history 失败 %s: %s", path, e, exc_info=True)
+        if strict:
+            raise ValueError(f"历史信号文件损坏: {path}") from e
         return {}
 
 
@@ -42,16 +48,14 @@ def save_history(strategy_name, history):
     sorted_dates = sorted(history.keys(), reverse=True)
     keep = sorted_dates[:KEEP_MAX_DAYS]
     history = {d: history[d] for d in keep}
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    from core.atomic_io import atomic_write_json
+    atomic_write_json(path, history, indent=2)
 
 
 def record_today(strategy_name, codes):
     """记录今天的推荐"""
     today = datetime.date.today().strftime("%Y-%m-%d")
-    history = load_history(strategy_name)
+    history = load_history(strategy_name, strict=True)
     history[today] = list(codes)
     save_history(strategy_name, history)
 

@@ -1,0 +1,52 @@
+# E-62：把 ruff（F,E9,B）与 pytest 接进 CI，防止「本地能过、合并后才报」
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: 主体/requirements.txt
+
+      - name: 安装依赖
+        working-directory: 主体
+        run: |
+          python -m pip install --upgrade pip
+          # CI 只跑离线单测，不装 akshare/pywebview（联网/桌面 GUI 不参与单测）
+          pip install pandas numpy requests tqdm certifi fastapi starlette httpx pytest pytest-cov uvicorn ruff
+
+      - name: ruff（F,E9,B）
+        working-directory: 主体
+        run: ruff check .
+
+      - name: 敏感串扫描（E-54）
+        working-directory: 主体
+        run: python tools/sensitive_scan.py
+
+      - name: dist 版本未落伍（E-45）
+        working-directory: 主体
+        run: python tools/check_dist_version.py --strict
+
+      - name: pytest + 覆盖率
+        working-directory: 主体
+        env:
+          QUANT_HOME: ${{ runner.temp }}/quant_home
+        run: |
+          mkdir -p "$QUANT_HOME"
+          python -m pytest tests -q --cov=main_body/core --cov-report=term-missing

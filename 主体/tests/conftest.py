@@ -46,8 +46,19 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(home):
-    app = create_app()
+    app = create_app(allow_testclient=True)
     app.state.port = None  # 测试不监听端口，不写 server.port
+    with TestClient(app) as c:
+        # E-55：写接口需要 CSRF token；真实前端从 /api/csrf 取，测试这里直接注入头
+        c.headers.update({"X-CSRF-Token": app.state.csrf_token})
+        yield c
+
+
+@pytest.fixture
+def raw_client(home):
+    """不带 CSRF token 的客户端（用于验证防护本身）"""
+    app = create_app(allow_testclient=True)
+    app.state.port = None
     with TestClient(app) as c:
         yield c
 

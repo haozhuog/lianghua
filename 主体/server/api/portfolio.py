@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import threading
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -36,8 +37,8 @@ def strategy_push(request: Request):
 def _holdings_payload(with_check: bool):
     from core import holdings as hd
 
-    hs = hd.load_holdings()
-    out = {"holdings": hs, "closed": hd.load_closed()}
+    hs, closed = hd.load_snapshot()
+    out = {"holdings": hs, "closed": closed}
     if with_check:
         active = [c for c, h in hs.items() if h.get("status") == "holding"]
         if not active:
@@ -50,7 +51,8 @@ def _holdings_payload(with_check: bool):
 
 
 @router.get("/holdings")
-def get_holdings(check: bool = True):
+def get_holdings(check: bool = False):
+    """默认只返回台账（纯文件读）；check=true 才跑逐只离场判定（会读 CSV 并算指标）"""
     return _holdings_payload(check)
 
 
@@ -94,7 +96,7 @@ def holdings_buy(body: dict = Body(...)):
                           note=str(body.get("note") or ""), name=str(body.get("name") or ""),
                           plan=plan)
     except (ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     if not ok_:
         raise HTTPException(400, msg)
     return ok(msg=msg, holdings=hd.load_holdings())
@@ -129,7 +131,7 @@ def holdings_sell(body: dict = Body(...)):
         ok_, msg = hd.sell(code, price=price, day=day,
                            note=str(body.get("note") or ""))
     except (ValueError, TypeError) as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     if not ok_:
         raise HTTPException(400, msg)
     return ok(msg=msg, holdings=hd.load_holdings(), closed=hd.load_closed())
@@ -165,8 +167,39 @@ def forward_fill(request: Request):
 
 # ---------- 盯盘 ----------
 
+# E-56：/api/watch 无缓存时最坏 30 只 × (2×10s) / 6 线程 ≈ 100 秒，前端 5 秒轮询会叠加。
+# 加 60 秒内存缓存 + 单次 1×5 秒超时；超时/异常返回上一次的 stale 值而不是干等。
+_WATCH_TTL = 60.0
+_WATCH_TIMEOUT = 5
+_WATCH_TRIES = 1
+_WATCH_CACHE = {}          # key -> {"at": ts, "payload": {...}}
+_WATCH_LOCK = threading.Lock()
+
+
+def _watch_cache_get(key):
+    with _WATCH_LOCK:
+        item = _WATCH_CACHE.get(key)
+    if not item:
+        return None, 0.0
+    return item["payload"], time.time() - item["at"]
+
+
+def _watch_cache_put(key, payload):
+    with _WATCH_LOCK:
+        _WATCH_CACHE[key] = {"at": time.time(), "payload": payload}
+        # 只保留最近的 16 个组合，防止长期运行内存增长
+        if len(_WATCH_CACHE) > 16:
+            for k, _ in sorted(_WATCH_CACHE.items(), key=lambda kv: kv[1]["at"])[:-16]:
+                _WATCH_CACHE.pop(k, None)
+
+
+def clear_watch_cache():
+    with _WATCH_LOCK:
+        _WATCH_CACHE.clear()
+
+
 @router.get("/watch")
-def watch(codes: str = "", levels: str = ""):
+def watch(codes: str = "", levels: str = "", refresh: bool = False):
     from core import watcher
 
     seen = set()
@@ -180,19 +213,23 @@ def watch(codes: str = "", levels: str = ""):
         raise HTTPException(400, "缺少 codes")
     try:
         lv = json.loads(levels) if levels else {}
-    except Exception:
-        raise HTTPException(400, "levels 不是合法 JSON")
+    except Exception as e:
+        raise HTTPException(400, "levels 不是合法 JSON") from e
     if not isinstance(lv, dict):
         raise HTTPException(400, "levels 必须是对象")
 
     targets = code_list[:30]
+    cache_key = (tuple(targets), json.dumps(lv, sort_keys=True, ensure_ascii=False))
+    cached, age = _watch_cache_get(cache_key)
+    if not refresh and cached is not None and age < _WATCH_TTL:
+        return {**cached, "cached": True, "age": round(age, 1)}
 
     def _fetch_one(code):
         conf = lv.get(code) or {}
         if not isinstance(conf, dict):
             conf = {}
         try:
-            df = watcher.refresh(code, tries=2, timeout=10)
+            df = watcher.refresh(code, tries=_WATCH_TRIES, timeout=_WATCH_TIMEOUT)
             a = watcher.analyze(code, df, stop=conf.get("stop"), target=conf.get("target"),
                                 name=conf.get("name", "")) if df is not None else None
         except Exception as e:
@@ -207,7 +244,41 @@ def watch(codes: str = "", levels: str = ""):
     else:
         with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
             out = list(pool.map(_fetch_one, targets))
-    return {"items": out, "time": time.time()}
+
+    # 全部失败不覆盖缓存；部分失败时保留旧缓存里的健康条目（标 stale），仅用新成功条目刷新缓存
+    usable = [x for x in out if not x.get("error")]
+    if not usable:
+        if cached is not None:
+            return {**cached, "cached": True, "stale": True, "age": round(age, 1),
+                    "error": "取数失败，返回 %.0f 秒前的数据" % age}
+        return {"items": out, "time": time.time()}
+
+    prev_map = {x["code"]: x for x in (cached or {}).get("items", [])
+                if isinstance(x, dict) and x.get("code") and not x.get("error")}
+    merged = []
+    cache_items = []
+    has_stale = False
+    for item in out:
+        code = item.get("code")
+        if item.get("error") and code in prev_map:
+            stale_item = {**prev_map[code], "stale": True, "stale_error": item["error"]}
+            merged.append(stale_item)
+            cache_items.append(prev_map[code])
+            has_stale = True
+        else:
+            merged.append(item)
+            if not item.get("error"):
+                cache_items.append(item)
+            elif code in prev_map:
+                cache_items.append(prev_map[code])
+            else:
+                cache_items.append(item)
+
+    _watch_cache_put(cache_key, {"items": cache_items, "time": time.time()})
+    resp = {"items": merged, "time": time.time(), "cached": False}
+    if has_stale:
+        resp["stale"] = True
+    return resp
 
 
 def _bars(df, days=1):

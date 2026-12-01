@@ -1,7 +1,6 @@
 import os
 import tarfile
 
-from config import settings as cfg
 from core import backup as bk
 from tests.conftest import make_csv  # noqa: F401
 from tests.test_tasks import wait_terminal

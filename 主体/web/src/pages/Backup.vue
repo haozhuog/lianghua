@@ -72,7 +72,7 @@ async function doRestore() {
   const s = restoreTarget.value
   restoreOpen.value = false
   try {
-    await store.start('backup_restore', { path: s.path, code_only: restoreCodeOnly.value }, `回档 ${s.name}`)
+    await store.start('backup_restore', { path: s.path, code_only: restoreCodeOnly.value, confirm: true }, `回档 ${s.name}`)
   } catch (e) {
     ElMessage.error(err(e))
   }

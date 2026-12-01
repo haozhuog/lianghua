@@ -7,6 +7,10 @@ import requests
 from config import settings as cfg
 from config.app_paths import secret_file
 
+from core.logging_setup import get_logger as _get_logger
+
+_log = _get_logger(__name__)
+
 
 def _secret_path():
     """secret.json 位置：<app_home>/config/secret.json（开发态回退到 main_body/config/secret.json）。"""
@@ -28,8 +32,8 @@ def _token():
         v = (d.get("PUSHPLUS_TOKEN") or "").strip()
         if v:
             return v
-    except Exception:
-        pass
+    except Exception as e:
+        _log.debug("_token 失败: %s", e, exc_info=True)
     return (getattr(cfg, "PUSHPLUS_TOKEN", "") or "").strip()
 
 

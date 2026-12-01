@@ -9,7 +9,12 @@ PyInstaller 不能跨平台，必须在 Windows 上执行：
 """
 import os
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 SPECPATH = os.path.abspath(SPECPATH)  # noqa: F821  (PyInstaller 注入)
 ROOT = os.path.dirname(SPECPATH)
@@ -28,7 +33,9 @@ binaries = []
 hiddenimports = []
 
 # ---- 纯 Python 包：整包收集（akshare 全量导入、uvicorn 按字符串选协议、pywebview 多后端）
-for pkg in ("akshare", "core", "config", "uvicorn", "anyio", "webview", "curl_cffi",
+# E-64：server 必须整包收集——desktop.py 只按字符串加载 server.app，
+# 新增的 server/api/*.py 若没被主链 import 到，collect_submodules 之前会漏带 → 打包版 404
+for pkg in ("akshare", "core", "config", "server", "uvicorn", "anyio", "webview", "curl_cffi",
             "websockets", "h11", "httptools", "watchfiles", "python_dotenv"):
     try:
         hiddenimports += collect_submodules(pkg)

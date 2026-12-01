@@ -52,8 +52,10 @@ def version_info():
                 if isinstance(d, dict):
                     d.setdefault("version", "dev")
                     return d
-            except Exception:
-                pass
+            except FileNotFoundError:
+                pass      # 开发态没有 dist/version.json 是正常的
+            except Exception as e:
+                print(f"[前端版本] 读取 {p} 失败，按 dev 处理: {e}")
     return {"version": "dev", "sha": None, "build_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
 
 

@@ -37,6 +37,10 @@ import pandas as pd
 from config import settings as cfg
 from core import strategy2 as s2
 
+from core.logging_setup import get_logger as _get_logger
+
+_log = _get_logger(__name__)
+
 LEDGER_DIR = os.path.join(cfg.DATA_DIR, "ledger")
 _INIT_FILE = os.path.join(LEDGER_DIR, "forward_records.json")
 _INIT_LEGACY_FILE = os.path.join(getattr(cfg, "CACHE_DIR", os.path.join(cfg.DATA_DIR, "cache")),
@@ -69,8 +73,8 @@ def _migrate_legacy():
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         os.replace(legacy, target)
-    except Exception:
-        pass
+    except Exception as e:
+        _log.warning("_migrate_legacy 失败: %s", e, exc_info=True)
 
 
 def load():
@@ -89,13 +93,10 @@ def load():
 
 
 def save(d):
+    from core.atomic_io import atomic_write_json
     target = _file()
-    os.makedirs(os.path.dirname(target), exist_ok=True)
     d["updated"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, target)
+    atomic_write_json(target, d, indent=1)
 
 
 # ============ 记录 ============
@@ -117,8 +118,8 @@ def _snapshot(r, side, data_dict):
             else:
                 close = float(df["收盘"].iloc[-1])
             day = str(df["日期"].iloc[-1])[:10]
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("_snapshot 失败: %s", e, exc_info=True)
     if close is None:
         close = float(r.get("price") or 0) or None
     return {
@@ -134,15 +135,20 @@ def _snapshot(r, side, data_dict):
         "target": plan.get("target") or lv.get("target") or r.get("target_price"),
         "be_trigger": plan.get("be_trigger"),
         "be_price": plan.get("be_price"),
+        "abandon_open": plan.get("abandon_open") or (plan.get("target") or lv.get("target")),
         "shares": plan.get("shares"),
-        "odds": r.get("odds_net") if r.get("odds_net") is not None else r.get("odds"),
+        # E-53：策略2 现在给 odds_s2/odds_net，策略1 给 odds_s1；旧台账仍可能是 odds
+        "odds": (r.get("odds_s2") if r.get("odds_s2") is not None
+                 else r.get("odds_net") if r.get("odds_net") is not None
+                 else r.get("odds_s1") if r.get("odds_s1") is not None else r.get("odds")),
+        "odds_basis": r.get("odds_basis"),
         "stop_pct": plan.get("stop_pct"),
         "target_pct": plan.get("target_pct"),
         "time_stop_days": plan.get("time_stop_days") or s2.TIME_STOP_DAYS,
         "score": r.get("score"),
         "extra": r.get("extra_info") or "",
         "filled": {},                      # {"1": {...}, "5": {...}}
-        "status": "open",                  # open / stopped / targeted / timeout
+        "status": "open",                  # open / stopped / targeted / timeout / abandoned
         "closed_day": None,
         "closed_price": None,
         "ret_pct": None,
@@ -181,31 +187,80 @@ def record(watch, rec, data_dict=None, dry=False):
 
 
 # ============ 回填 ============
-def _load_close(code):
-    """读本地 CSV，返回 {日期: 裸价收盘}（按日期升序）
+def _load_ohlc(code):
+    """读本地 CSV，返回 ({日期: 裸价收盘}, {日期: 裸价开盘}, {日期: 折算因子})
 
     回填用的 stop/target 是真实成交价，所以这里也必须还原到裸价。
+    开盘价用「后复权价 - 当日复权偏移」还原（复权是加法口径）。
+
+    份额折算：折算前裸价是折算后的 4 倍口径，直接跨折算日相除会把 +5%
+    算成 -73%。这里把整条序列统一换算到「最新交易日口径」（裸价 × 当日之后
+    的累计折算因子），同时返回每天的因子，供调用方把信号日的止损/目标
+    一起换算到同一口径。
     """
     from core import data_processor as dp
+    closes, opens, scales = {}, {}, {}
     try:
         df = dp.load_local_data(code)
         if df is None or df.empty:
-            return {}
-        close = df["收盘"]
+            return closes, opens, scales
+        # 先做幂等断崖修补，保证 开盘/收盘 统一到当前后复权口径，避免对已修或未修 CSV 偏移算错
+        df = dp.fix_breaks(df)
+        close = pd.to_numeric(df["收盘"], errors="coerce")
+        raw = close
+        days = df["日期"].astype(str).str[:10]
+        # day -> 换算到最新口径要乘的累计因子（无折算时全是 1.0）
+        scale_by_day = {}
+        scale_arr = None
+        try:
+            factors = dp.split_factors(df)
+        except Exception as e:
+            _log.warning("_load_ohlc 折算识别失败 %s: %s", code, e, exc_info=True)
+            factors = {}
+        if factors:
+            import numpy as _np
+            days_arr = days.to_numpy()
+            split_days = _np.array(sorted(str(d)[:10] for d in factors), dtype="U10")
+            split_cum = _np.array([float(factors[d]) for d in split_days], dtype=float)
+            pos = _np.searchsorted(split_days, days_arr, side="right")
+            scale_arr = _np.ones(len(df), dtype=float)
+            has = pos < len(split_days)
+            scale_arr[has] = split_cum[pos[has]]
+            if not _np.all(_np.isfinite(scale_arr)) or (scale_arr <= 0).any():
+                scale_arr = _np.ones(len(df), dtype=float)
+            scale_by_day = dict(zip(days_arr, (float(x) for x in scale_arr)))
         if "原始收盘" in df.columns:
-            raw = pd.to_numeric(df["原始收盘"], errors="coerce")
-            close = raw.where(raw > 0, close)
-        out = {}
-        for day, px in zip(df["日期"].astype(str).str[:10], close):
+            raw_col = pd.to_numeric(df["原始收盘"], errors="coerce")
+            raw = raw_col.where(raw_col > 0, close)
+        if scale_arr is not None:
+            raw = raw * pd.Series(scale_arr, index=df.index, dtype=float)
+        offset = close - raw
+        # fix_breaks 已将 开盘/收盘 统一到最新折算口径，再减当前口径分红偏移即可得当前口径裸开盘价
+        open_ = pd.to_numeric(df["开盘"], errors="coerce") - offset
+        for day, c, o in zip(days, raw, open_):
             try:
-                v = float(px)
+                cv = float(c)
             except (TypeError, ValueError):
                 continue
-            if v > 0:
-                out[day] = v
-        return out
-    except Exception:
-        return {}
+            if not (pd.notna(cv) and cv > 0):
+                continue
+            closes[day] = cv
+            scales[day] = scale_by_day.get(day, 1.0)
+            try:
+                ov = float(o)
+                if pd.notna(ov) and ov > 0:
+                    opens[day] = ov
+            except (TypeError, ValueError):
+                pass
+        return closes, opens, scales
+    except Exception as e:
+        _log.warning("_load_ohlc 失败 %s: %s", code, e, exc_info=True)
+        return closes, opens, scales
+
+
+def _load_close(code):
+    """读本地 CSV，返回 {日期: 裸价收盘}（已统一到最新口径，可直接跨日相除）"""
+    return _load_ohlc(code)[0]
 
 
 def fill():
@@ -219,8 +274,8 @@ def fill():
             total += 1
             code = s["code"]
             if code not in cache:
-                cache[code] = _load_close(code)
-            closes = cache[code]
+                cache[code] = _load_ohlc(code)
+            closes, opens, scales = cache[code]
             if not closes:
                 continue
             dates = sorted(closes.keys())
@@ -229,6 +284,24 @@ def fill():
                 continue
             idx = dates.index(base_day)
             base_close = closes[base_day]
+            # 信号日的价格单位 → 最新口径：持有期内发生份额折算时，台账里
+            # 记的 stop/target/be 还是折算前口径，必须一起换算才能比较。
+            adj = float(scales.get(base_day, 1.0) or 1.0)
+
+            # 次日开盘 ≥ 目标价 → 放弃买入（与回测、策略2 文案同一口径），
+            # 这类信号不应留在「未结」里再被止损/超时统计
+            if s.get("status") == "open" and idx + 1 < len(dates):
+                abandon = float(s["abandon_open"]) * adj if s.get("abandon_open") else None
+                target = float(s["target"]) * adj if s.get("target") else None
+                gate_px = abandon if abandon is not None else target
+                nxt = dates[idx + 1]
+                if gate_px and opens.get(nxt, 0) >= gate_px:
+                    s["status"] = "abandoned"
+                    s["closed_day"] = nxt
+                    s["closed_price"] = round(opens[nxt] / adj, 4)
+                    s["abandon_reason"] = "次日开盘≥%.4f" % round(gate_px / adj, 4)
+                    changed += 1
+                    continue
 
             # N 日收益
             for n in FILL_DAYS:
@@ -239,22 +312,24 @@ def fill():
                 if k in s.get("filled", {}):
                     continue
                 px = closes[dates[j]]
+                # 台账价格统一存「信号日口径」（÷ 折算因子），ret_pct 是比值、不必换算
                 s.setdefault("filled", {})[k] = {
                     "date": dates[j],
-                    "close": round(px, 4),
+                    "close": round(px / adj, 4),
                     "ret_pct": round((px / base_close - 1) * 100, 3) if base_close else None,
                 }
                 changed += 1
 
             # 状态判定（在 time_stop_days 窗口内逐日走：先判当前止损/止盈，再判当日是否触发保本抬升）
             if s.get("status") == "open":
-                stop = float(s["stop"]) if s.get("stop") else None
-                target = float(s["target"]) if s.get("target") else None
-                be_trigger = float(s["be_trigger"]) if s.get("be_trigger") else None
-                be_price = float(s["be_price"]) if s.get("be_price") else None
+                stop = float(s["stop"]) * adj if s.get("stop") else None
+                target = float(s["target"]) * adj if s.get("target") else None
+                be_trigger = float(s["be_trigger"]) * adj if s.get("be_trigger") else None
+                be_price = float(s["be_price"]) * adj if s.get("be_price") else None
                 be_usable = bool(be_trigger and be_price and (target is None or be_price < target))
-                be_hit = bool(s.get("be_hit"))
-                eff_stop = (max(stop, be_price) if stop else be_price) if (be_hit and be_usable) else stop
+                # 从第 1 天重放时必须以未触发状态起跑，防止上次未平仓持久化了后来的 be_hit
+                be_hit = False
+                eff_stop = stop
 
                 limit = max(1, int(s.get("time_stop_days") or s2.TIME_STOP_DAYS))
                 end_idx = min(len(dates) - 1, idx + limit)
@@ -263,7 +338,7 @@ def fill():
                     if eff_stop and px <= eff_stop:
                         s["status"] = "stopped"
                         s["closed_day"] = dates[j]
-                        s["closed_price"] = round(px, 4)
+                        s["closed_price"] = round(px / adj, 4)
                         s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
                         if be_hit and be_usable and (stop is None or eff_stop > stop):
                             s["be_closed"] = True
@@ -272,7 +347,7 @@ def fill():
                     if target and px >= target:
                         s["status"] = "targeted"
                         s["closed_day"] = dates[j]
-                        s["closed_price"] = round(px, 4)
+                        s["closed_price"] = round(px / adj, 4)
                         s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
                         changed += 1
                         break
@@ -288,7 +363,7 @@ def fill():
                         px = closes[timeout_day]
                         s["status"] = "timeout"
                         s["closed_day"] = timeout_day
-                        s["closed_price"] = round(px, 4)
+                        s["closed_price"] = round(px / adj, 4)
                         s["ret_pct"] = round((px / base_close - 1) * 100, 3) if base_close else None
                         changed += 1
     if changed:
@@ -314,6 +389,7 @@ def stats():
         "stopped": len([r for r in rows if r.get("status") == "stopped"]),
         "targeted": len([r for r in rows if r.get("status") == "targeted"]),
         "timeout": len([r for r in rows if r.get("status") == "timeout"]),
+        "abandoned": len([r for r in rows if r.get("status") == "abandoned"]),
         "be_hit": len([r for r in rows if r.get("be_hit")]),
         "be_closed": len([r for r in rows if r.get("be_closed")]),
         "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
@@ -338,8 +414,10 @@ def format_stats(st=None):
         return "前向记录：暂无数据（还没出过票，或还没跑过 --record）"
     L = []
     L.append("前向验证记录")
-    L.append("  信号总数 %d  未结 %d  已结 %d（止损 %d / 到目标 %d / 超时 %d）" % (
-        st["total"], st["open"], st["closed"], st["stopped"], st["targeted"], st["timeout"]))
+    # E-33：放弃的信号没有收益，不能算进「已结」，否则「已结 0（放弃 1）」自相矛盾
+    L.append("  信号总数 %d  未结 %d  放弃 %d  已结 %d（止损 %d / 到目标 %d / 超时 %d）" % (
+        st["total"], st["open"], st.get("abandoned", 0), st["closed"], st["stopped"],
+        st["targeted"], st.get("timeout", 0)))
     if st["closed"]:
         L.append("  胜率 %.1f%%   平均收益 %+.2f%%   平均盈利 %+.2f%%   平均亏损 %+.2f%%" % (
             st["win_rate"], st["avg_ret"], st["avg_win"] or 0, st["avg_loss"] or 0))

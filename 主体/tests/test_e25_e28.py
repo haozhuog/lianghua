@@ -4,12 +4,10 @@ import importlib.util
 import json
 import os
 import pathlib
-import sys
 import threading
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from config import app_paths, settings as cfg
 
@@ -191,7 +189,6 @@ def test_e28_unified_runner_job_panel_cli_and_no_matplotlib(home, monkeypatch):
         assert pkg not in reqs
 
     import core
-    from core import runner
     from server import job
 
     recorded = []

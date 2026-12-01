@@ -1404,10 +1404,11 @@ class QuantPanel:
             d["MA20"] = d["收盘"].rolling(20).mean()
             out = []
             for _, r in d.tail(30).iterrows():
-                def _f(k):
-                    v = r[k]
+                row = r.to_dict()
+                def _f(k, _row=row):
+                    v = _row[k]
                     return float(v) if pd.notna(v) else None
-                out.append({"d": r["日期"].strftime("%Y-%m-%d"),
+                out.append({"d": row["日期"].strftime("%Y-%m-%d"),
                             "o": _f("开盘"), "h": _f("最高"),
                             "l": _f("最低"), "c": _f("收盘"),
                             "m5": _f("MA5"), "m10": _f("MA10"),
