@@ -4,8 +4,23 @@
 用法：python packaging/make_icon.py
 """
 import os
+import sys
 
 from PIL import Image, ImageDraw
+
+
+def _configure_stdio():
+    """Windows 管道/重定向时默认是 cp1252/cp936，中文日志会 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICON = os.path.join(HERE, "量化面板.ico")

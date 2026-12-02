@@ -16,6 +16,20 @@ import time
 import traceback
 import urllib.request
 
+
+def _configure_stdio():
+    """Windows 管道/重定向时默认是 cp1252/cp936，中文日志会 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 if not getattr(sys, "frozen", False):
     for p in (os.path.join(HERE, "main_body"), HERE):
