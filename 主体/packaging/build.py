@@ -341,6 +341,17 @@ def run_selftest(app_dir):
     return r.returncode == 0, out
 
 
+def clean_runtime_artifacts(app_dir):
+    """自检会初始化日志/端口文件；这些运行痕迹不应进入发布包。"""
+    cache = os.path.join(app_dir, "data", "cache")
+    shutil.rmtree(os.path.join(cache, "log"), ignore_errors=True)
+    for name in ("crash.log", ".write_test", "server.port"):
+        try:
+            os.remove(os.path.join(cache, name))
+        except OSError:
+            pass
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -471,6 +482,7 @@ def main(argv=None):
         if not ok:
             _log("❌ 自检失败（见上方输出）。可用 --skip-selftest 跳过后手动排查。")
             return 2
+    clean_runtime_artifacts(app_dir)
     if a.sign:
         sign_file(os.path.join(app_dir, APP_EXE))
     if not a.no_zip:
