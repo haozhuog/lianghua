@@ -47,6 +47,11 @@ function formatLedgerCell(val) {
   return String(val)
 }
 
+function pnlTone(v) {
+  if (v == null) return 'text-muted-foreground'
+  return v >= 0 ? 'up' : 'down'
+}
+
 const TONE = {
   bad: 'pill-up border-transparent',
   warn: 'pill-warn border-transparent',
@@ -101,20 +106,29 @@ export default function HoldingsPage() {
     let warnCount = 0
     let exitCount = 0
     let beCount = 0
+    let errorCount = 0
     for (const c of checks) {
+      if (c.error) {
+        errorCount++
+        continue
+      }
       const sh = Number(c.shares) || 0
       const bp = Number(c.buy_price) || 0
       const pr = Number(c.price) || bp
       cost += bp * sh
       mkt += pr * sh
-      pnl += Number(c.pnl_amount) || (pr - bp) * sh
+      const amt = c.pnl_amount != null ? Number(c.pnl_amount) : NaN
+      pnl += Number.isFinite(amt) ? amt : (pr - bp) * sh
       const lt = levelType(c.level)
       if (lt === 'bad') exitCount++
       else if (lt === 'warn') warnCount++
       if (c.be_hit) beCount++
     }
     const pnlPct = cost > 0 ? (pnl / cost) * 100 : null
-    return { count: checks.length, cost, mkt, pnl, pnlPct, exitCount, warnCount, beCount }
+    return {
+      count: checks.length - errorCount, cost, mkt, pnl, pnlPct,
+      exitCount, warnCount, beCount, errorCount,
+    }
   }, [checks])
 
   const holdingRows = useMemo(
@@ -159,7 +173,7 @@ export default function HoldingsPage() {
       width: 78,
       align: 'right',
       sortable: true,
-      render: (r) => <span className={`mono ${r.pnl_pct >= 0 ? 'up' : 'down'}`}>{fmtPct(r.pnl_pct)}</span>,
+      render: (r) => <span className={`mono ${pnlTone(r.pnl_pct)}`}>{fmtPct(r.pnl_pct)}</span>,
     },
     { key: 'note', label: '备注', render: (r) => <span className="text-[11px] text-muted-foreground">{r.note || '-'}</span> },
   ]
@@ -198,16 +212,21 @@ export default function HoldingsPage() {
     if (!Number.isFinite(price) || price <= 0) return toast.error('价格需大于 0')
     if (!Number.isInteger(shares) || shares < 100) return toast.error('份额需为不小于 100 的整数')
     if (submitting) return
-    const stopNum = buyForm.stop !== '' ? Number(buyForm.stop) : null
-    const targetNum = buyForm.target !== '' ? Number(buyForm.target) : null
-    const plan =
-      buyForm.plan || Number.isFinite(stopNum) || Number.isFinite(targetNum)
-        ? {
-            ...(buyForm.plan || {}),
-            ...(Number.isFinite(stopNum) && stopNum > 0 ? { stop: stopNum } : {}),
-            ...(Number.isFinite(targetNum) && targetNum > 0 ? { target: targetNum } : {}),
-          }
-        : undefined
+    const stopRaw = String(buyForm.stop ?? '').trim()
+    const targetRaw = String(buyForm.target ?? '').trim()
+    const stopNum = stopRaw !== '' ? Number(stopRaw) : null
+    const targetNum = targetRaw !== '' ? Number(targetRaw) : null
+    if (stopNum !== null && (!Number.isFinite(stopNum) || stopNum <= 0)) return toast.error('止损价需大于 0')
+    if (targetNum !== null && (!Number.isFinite(targetNum) || targetNum <= 0)) return toast.error('目标价需大于 0')
+    const nextPlan = buyForm.plan ? { ...buyForm.plan } : {}
+    if (stopNum != null) nextPlan.stop = stopNum
+    else delete nextPlan.stop
+    if (targetNum != null) nextPlan.target = targetNum
+    else delete nextPlan.target
+    for (const k of Object.keys(nextPlan)) {
+      if (nextPlan[k] === undefined || nextPlan[k] === null) delete nextPlan[k]
+    }
+    const plan = Object.keys(nextPlan).length ? nextPlan : undefined
     setSubmitting('buy')
     try {
       const r = await api.post('/api/holdings/buy', {
@@ -320,7 +339,7 @@ export default function HoldingsPage() {
       sortable: true,
       render: (r) => (
         <div className="leading-tight">
-          <span className={`mono ${r.pnl_pct >= 0 ? 'up' : 'down'}`}>{fmtPct(r.pnl_pct)}</span>
+          <span className={`mono ${pnlTone(r.pnl_pct)}`}>{fmtPct(r.pnl_pct)}</span>
           <div className="mono text-[10px] text-muted-foreground">{fmtNum(r.pnl_amount, 0)}</div>
         </div>
       ),
@@ -413,6 +432,7 @@ export default function HoldingsPage() {
           <div className="kpi-value">{summary.count} 只</div>
           <div className="kpi-sub">
             离场 {summary.exitCount} / 警示 {summary.warnCount} / 保本 {summary.beCount}
+            {summary.errorCount > 0 ? ` / 异常 ${summary.errorCount}` : ''}
           </div>
         </div>
         <div className="ledger-cell">
@@ -441,8 +461,8 @@ export default function HoldingsPage() {
           </div>
           <span className="hidden text-[12px] text-muted-foreground md:inline">点击行查看日线与止损目标，点「卖出」自动填表</span>
           <div className="flex flex-wrap gap-2 sm:ml-auto">
-            <Button variant="outline" size="sm" onClick={() => load(true)} disabled={loading}>
-              <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /> 刷新
+            <Button variant="outline" size="sm" onClick={() => load(true)} disabled={loading || refreshing}>
+              <RefreshCw className={`size-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} /> 刷新
             </Button>
             <Button size="sm" disabled={running} onClick={runCheck}>
               <RefreshCw className="size-3.5" /> 持仓检查
@@ -504,7 +524,7 @@ export default function HoldingsPage() {
                 <Input type="number" step="0.001" value={buyForm.price} onChange={(e) => setBuyForm({ ...buyForm, price: e.target.value })} className="h-8 w-full min-w-0 mono" placeholder="0.000" />
               </FormRow>
               <FormRow label="份额">
-                <Input type="number" step="100" value={buyForm.shares} onChange={(e) => setBuyForm({ ...buyForm, shares: e.target.value })} className="h-8 w-full min-w-0 mono" placeholder="100" />
+                <Input type="number" step="1" value={buyForm.shares} onChange={(e) => setBuyForm({ ...buyForm, shares: e.target.value })} className="h-8 w-full min-w-0 mono" placeholder="100" />
               </FormRow>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

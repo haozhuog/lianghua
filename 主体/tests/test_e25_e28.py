@@ -96,6 +96,14 @@ def test_e26_trade_calendar_target_date_and_main_deleted_count(home, monkeypatch
     from core import data_processor as dp
     import main as main_mod
 
+    # CI 不安装 akshare，不能依赖 akshare 包内的 calendar.json。这里显式写入
+    # 覆盖断言所需日期的日历缓存，保证测试在任何 Python 环境都走同一套判定。
+    calendar_file = home / "data" / "cache" / "trade_calendar.json"
+    calendar_file.write_text(json.dumps({"dates": [
+        "20260929", "20260930", "20261008", "20261009",
+        "20261127", "20261130", "20261201", "20261204", "20261207",
+    ]}), encoding="utf-8")
+
     # 1) 国庆长假期间（2026-10-05 16:00 周一休市）与节后首日盘中（2026-10-08 10:00）
     assert dp.get_target_date(dt.datetime(2026, 10, 5, 16, 0), refresh_online=False) == dt.date(2026, 9, 30)
     assert dp.get_target_date(dt.datetime(2026, 10, 8, 10, 0), refresh_online=False) == dt.date(2026, 9, 30)
@@ -112,11 +120,12 @@ def test_e26_trade_calendar_target_date_and_main_deleted_count(home, monkeypatch
     assert view_tool.get_target_date(dt.datetime(2026, 10, 5, 16, 0)) == dt.date(2026, 9, 30)
 
     # 2) 超出内置日历时按需走在线接口 + 缓存，失败时安全降级回常规工作日
-    monkeypatch.setattr(dp.ak, "tool_trade_date_hist_sina", lambda: pd.DataFrame({"trade_date": ["2030-01-02"]}))
+    # 直接 patch dp._ak，避免测试环境必须安装 akshare。
+    monkeypatch.setattr(dp, "_ak", lambda *_a, **_k: pd.DataFrame({"trade_date": ["2030-01-02"]}))
     assert dp.get_target_date(dt.datetime(2030, 1, 3, 10, 0), refresh_online=True) == dt.date(2030, 1, 2)
-    assert (home / "data" / "cache" / "trade_calendar.json").is_file()
+    assert calendar_file.is_file()
 
-    monkeypatch.setattr(dp.ak, "tool_trade_date_hist_sina", lambda: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(dp, "_ak", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("offline")))
     assert dp.get_target_date(dt.datetime(2035, 6, 4, 16, 0), refresh_online=True) == dt.date(2035, 6, 4)
 
     # 3) main.update_data 在回退跳过删除时不删文件且总结打印删除 0 只；safe_to_prune=True 时打印真实删除数

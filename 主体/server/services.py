@@ -271,7 +271,7 @@ def get_settings():
     return {
         "capital": int(cfg.CAPITAL), "daily_time": cfg.DAILY_TIME,
         "port": int(app_paths.load_app_config().get("port") or cfg.DEFAULT_PORT),
-        "theme": app_paths.load_app_config().get("theme") or "dark",
+        "theme": app_paths.load_app_config().get("theme") or "light",
         "pushplus_configured": bool(token), "pushplus_masked": _mask(token),
         "pushplus_from_env": bool(env_tok),
         "pushplus_from_quant_secret": bool(quant_secret),
@@ -402,6 +402,14 @@ def selftest(net=False):
         add("任务管理器", True)
     except Exception as e:
         add("任务管理器", False, str(e))
+    if sys.platform == "win32":
+        # 发布包必须带 pythonnet/clr_loader，否则 pywebview 会静默退回浏览器。
+        try:
+            import clr  # noqa: F401
+            import webview  # noqa: F401
+            add("WebView2 后端", True, f"pywebview {getattr(webview, '__version__', '')}")
+        except Exception as e:
+            add("WebView2 后端", False, str(e))
     if net:
         try:
             from core import data_processor as dp

@@ -13,8 +13,10 @@ export const useApp = create((set, get) => ({
   logOpen: false,
   version: null,
   theme: typeof document !== 'undefined' && document.documentElement.classList.contains('light') ? 'light' : 'dark',
+  persistedTheme: null,
   watchData: {},
   watchTick: 0,
+  watchUpdatedAt: null,
   _watchTaskId: null,
   _es: null,
   _sseChecking: false,
@@ -39,6 +41,7 @@ export const useApp = create((set, get) => ({
       set({ current: null })
     }
   },
+  setPersistedTheme: (theme) => set({ persistedTheme: theme === 'light' ? 'light' : 'dark' }),
   applyThemeDom: (theme) => {
     const next = theme === 'light' ? 'light' : 'dark'
     document.documentElement.classList.toggle('dark', next !== 'light')
@@ -55,6 +58,7 @@ export const useApp = create((set, get) => ({
       try {
         const s = await api.get('/api/settings')
         get().applyThemeDom(s.theme)
+        get().setPersistedTheme(s.theme)
       } catch (e) {
         console.error(e)
       }
@@ -72,7 +76,7 @@ export const useApp = create((set, get) => ({
   async start(job, args = {}, label = null) {
     const t = await api.post('/api/tasks', { job, args, label })
     if (job === 'watch_loop') {
-      set({ watchData: {}, watchTick: 0, _watchTaskId: t.id })
+      set({ watchData: {}, watchTick: 0, watchUpdatedAt: null, _watchTaskId: t.id })
     }
     get().attach(t.id)
     return t
@@ -134,7 +138,7 @@ export const useApp = create((set, get) => ({
     if (ev.type === 'state') {
       set({ current: { ...ev.data, id: ev.data.id || cur?.id } })
       if (ev.data?.job === 'watch_loop' && ev.data?.id && get()._watchTaskId !== ev.data.id) {
-        set({ watchData: {}, watchTick: 0, _watchTaskId: ev.data.id })
+        set({ watchData: {}, watchTick: 0, watchUpdatedAt: null, _watchTaskId: ev.data.id })
       }
     } else if (ev.type === 'progress' || ev.type === 'phase' || ev.type === 'result') {
       if (!cur) return
@@ -145,7 +149,11 @@ export const useApp = create((set, get) => ({
       const logs = get().logs.concat(ev.data.line)
       set({ logs: logs.length > 3000 ? logs.slice(logs.length - 3000) : logs })
     } else if (ev.type === 'watch' && ev.data && ev.data.code) {
-      set({ watchData: { ...get().watchData, [ev.data.code]: ev.data }, watchTick: get().watchTick + 1 })
+      set({
+        watchData: { ...get().watchData, [ev.data.code]: ev.data },
+        watchTick: get().watchTick + 1,
+        watchUpdatedAt: Date.now() / 1000,
+      })
     }
   },
 

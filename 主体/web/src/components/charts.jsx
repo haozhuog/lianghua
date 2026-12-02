@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import * as echarts from 'echarts/core'
-import { CandlestickChart, LineChart, BarChart, GaugeChart } from 'echarts/charts'
+import { CandlestickChart, LineChart, BarChart } from 'echarts/charts'
 import {
   GridComponent,
   TooltipComponent,
@@ -16,7 +16,6 @@ echarts.use([
   CandlestickChart,
   LineChart,
   BarChart,
-  GaugeChart,
   GridComponent,
   TooltipComponent,
   MarkLineComponent,
@@ -79,6 +78,9 @@ function tip(t) {
 
 const f3 = (v) => (v == null ? '-' : Number(v).toFixed(3))
 
+const escHtml = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+
 export function KLineChart({ k, height = 440, viewDays = 120 }) {
   const el = useRef(null)
   const themeV = useThemeVersion()
@@ -122,7 +124,7 @@ export function KLineChart({ k, height = 440, viewDays = 120 }) {
             const prev = i > 0 ? k.close[i - 1] : null
             const chg = prev ? ((k.close[i] - prev) / prev) * 100 : null
             const chgStr = chg == null ? '' : ` <span style="color:${chg >= 0 ? t.up : t.down}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</span>`
-            let s = `<b>${k.name || ''} ${k.dates[i]}</b>${chgStr}<br/>`
+            let s = `<b>${escHtml(k.name || '')} ${escHtml(k.dates[i])}</b>${chgStr}<br/>`
             s += `开 ${f3(k.open[i])} 高 ${f3(k.high[i])} 低 ${f3(k.low[i])} 收 <b>${f3(k.close[i])}</b><br/>`
             if (k.raw_close && k.raw_close[i] != null) s += `裸价 ${f3(k.raw_close[i])}  `
             s += `量 ${k.volume[i] == null ? '-' : (k.volume[i] / 1e4).toFixed(0) + '万'}<br/>`
@@ -272,46 +274,6 @@ export function IntradayChart({ bars = [], stop, target, prevClose, buyPrice, he
       }
     },
     [bars, stop, target, prevClose, buyPrice, themeV],
-  )
-  return <div ref={el} style={{ height }} className="w-full" />
-}
-
-export function Gauge({ value = 0, title = '', max = 100, height = 150 }) {
-  const el = useRef(null)
-  const themeV = useThemeVersion()
-  useChart(
-    el,
-    () => {
-      const t = tone()
-      const v = Number(value) || 0
-      const color = v >= 60 ? t.up : v >= 40 ? t.warn : t.down
-      return {
-        animation: false,
-        series: [
-          {
-            type: 'gauge',
-            startAngle: 210,
-            endAngle: -30,
-            min: 0,
-            max,
-            splitNumber: 5,
-            radius: '92%',
-            center: ['50%', '55%'],
-            progress: { show: true, width: 10, itemStyle: { color } },
-            axisLine: { lineStyle: { width: 10, color: [[1, cssVar('--muted', '#ebe7de')]] } },
-            axisTick: { show: false },
-            splitLine: { length: 5, distance: -12, lineStyle: { color: t.border } },
-            axisLabel: { show: false },
-            pointer: { length: '55%', width: 4, itemStyle: { color } },
-            anchor: { show: true, size: 7, itemStyle: { color } },
-            title: { offsetCenter: [0, '30%'], color: t.dim, fontSize: 11 },
-            detail: { valueAnimation: false, offsetCenter: [0, '62%'], fontSize: 22, fontWeight: 600, color: t.text, formatter: (x) => Math.round(x) },
-            data: [{ value: v, name: title }],
-          },
-        ],
-      }
-    },
-    [value, title, max, themeV],
   )
   return <div ref={el} style={{ height }} className="w-full" />
 }

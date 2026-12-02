@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +29,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           # CI 只跑离线单测，不装 akshare/pywebview（联网/桌面 GUI 不参与单测）
+          # 交易日历用例自带缓存夹具，不再依赖 akshare 是否安装。
           pip install pandas numpy requests tqdm certifi fastapi starlette httpx pytest pytest-cov uvicorn ruff
 
       - name: ruff（F,E9,B）

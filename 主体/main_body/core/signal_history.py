@@ -14,6 +14,7 @@ import os
 import json
 import datetime
 from config import settings as cfg
+from core.file_lock import file_lock
 
 KEEP_RECENT_DAYS = 10     # 观察池只需要近几天，这部分必须完整保留
 KEEP_MAX_DAYS = 120       # 额外保留上限，供前向验证/回溯统计使用
@@ -52,12 +53,17 @@ def save_history(strategy_name, history):
     atomic_write_json(path, history, indent=2)
 
 
+def _lock_file(strategy_name):
+    return get_history_file(strategy_name) + ".lock"
+
+
 def record_today(strategy_name, codes):
-    """记录今天的推荐"""
+    """记录今天的推荐（读改写全程持跨进程锁，避免并发覆盖）"""
     today = datetime.date.today().strftime("%Y-%m-%d")
-    history = load_history(strategy_name, strict=True)
-    history[today] = list(codes)
-    save_history(strategy_name, history)
+    with file_lock(_lock_file(strategy_name), timeout=60):
+        history = load_history(strategy_name, strict=True)
+        history[today] = list(codes)
+        save_history(strategy_name, history)
 
 
 def recent_dates(history, days=5, exclude_today=True):

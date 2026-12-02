@@ -36,6 +36,7 @@ import pandas as pd
 
 from config import settings as cfg
 from core import strategy2 as s2
+from core.file_lock import file_lock
 
 from core.logging_setup import get_logger as _get_logger
 
@@ -64,6 +65,10 @@ def _legacy_file():
 
 
 # ============ 读写 ============
+def _lock_file():
+    return os.path.join(os.path.dirname(os.path.abspath(_file())), ".forward_records.lock")
+
+
 def _migrate_legacy():
     """把旧版台账从 data/cache/（清缓存会误删）迁到 data/ledger/"""
     target = _file()
@@ -161,6 +166,11 @@ def record(watch, rec, data_dict=None, dry=False):
     关键：台账日期用**数据日期**（本地 CSV 末行），不是系统日期。
     否则收盘前跑会用「今天」标一条实际是昨天收盘的信号，回填时对不上。
     """
+    with file_lock(_lock_file(), timeout=60):
+        return _record_locked(watch, rec, data_dict=data_dict, dry=dry)
+
+
+def _record_locked(watch, rec, data_dict=None, dry=False):
     d = load()
     rows = []
     for side, arr in (("watch", watch or []), ("rec", rec or [])):
@@ -265,6 +275,11 @@ def _load_close(code):
 
 def fill():
     """回填所有未结信号的 N 日收益与状态"""
+    with file_lock(_lock_file(), timeout=180):
+        return _fill_locked()
+
+
+def _fill_locked():
     d = load()
     total = 0
     changed = 0

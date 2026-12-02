@@ -15,18 +15,23 @@ export function RiskLadder({
   variant = 'compact',
   className,
 }) {
-  const s = Number(stop)
-  const t = Number(target)
-  const p = Number(price)
-  const hasRange = Number.isFinite(s) && Number.isFinite(t) && t > s
-  const hasPrice = Number.isFinite(p)
+  const toNum = (v) => {
+    if (v == null || (typeof v === 'string' && v.trim() === '')) return null
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  const s = toNum(stop)
+  const t = toNum(target)
+  const p = toNum(price)
+  const hasRange = s !== null && t !== null && t > s
+  const hasPrice = p !== null
 
   if (!hasRange) {
     return (
       <div className={cn('mono text-[11px] text-muted-foreground', className)}>
-        {Number.isFinite(s) ? <span className="down">{fmtNum(s)}</span> : '-'}
+        {s !== null ? <span className="down">{fmtNum(s)}</span> : '-'}
         <span className="mx-1">/</span>
-        {Number.isFinite(t) ? <span className="up">{fmtNum(t)}</span> : '-'}
+        {t !== null ? <span className="up">{fmtNum(t)}</span> : '-'}
       </div>
     )
   }
@@ -35,16 +40,16 @@ export function RiskLadder({
   const clamp = (pct) => Math.max(2, Math.min(98, pct))
   const pricePct = hasPrice ? clamp(((p - s) / span) * 100) : 50
 
-  const es = Number(effStop)
-  const effPct = Number.isFinite(es) && es !== s && es > s && es < t ? clamp(((es - s) / span) * 100) : null
+  const es = toNum(effStop)
+  const effPct = es !== null && es !== s && es > s && es < t ? clamp(((es - s) / span) * 100) : null
 
-  const be = Number(beTrigger)
-  const bePct = Number.isFinite(be) && be > s && be < t ? clamp(((be - s) / span) * 100) : null
+  const be = toNum(beTrigger)
+  const bePct = be !== null && be > s && be < t ? clamp(((be - s) / span) * 100) : null
 
-  const distStop = hasPrice && p > 0 ? ((p - (Number.isFinite(es) ? es : s)) / p) * 100 : null
+  const distStop = hasPrice && p > 0 ? ((p - (es ?? s)) / p) * 100 : null
   const distTarget = hasPrice && p > 0 ? ((t - p) / p) * 100 : null
 
-  const nearStop = hasPrice && p <= (Number.isFinite(es) ? es : s) * 1.01
+  const nearStop = hasPrice && p <= (es ?? s) * 1.01
   const nearTarget = hasPrice && p >= t * 0.99
 
   return (
@@ -101,7 +106,7 @@ export function RiskLadder({
       <div className="mono flex items-center justify-between gap-2 text-[10px] leading-none">
         <span className="down">
           {variant === 'detail' && <span className="mr-1 text-muted-foreground">止损</span>}
-          {fmtNum(Number.isFinite(es) ? es : s)}
+          {fmtNum(es ?? s)}
           {variant === 'detail' && distStop != null && (
             <span className="ml-1 text-muted-foreground">(-{Math.max(0, distStop).toFixed(1)}%)</span>
           )}

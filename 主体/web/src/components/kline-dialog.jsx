@@ -15,6 +15,7 @@ export function KlineDialog({ open, onOpenChange, code, onCodeChange, items = []
   const [loading, setLoading] = useState(false)
   const [narrow, setNarrow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 640 : false))
   const seqRef = useRef(0)
+  const prevCodeRef = useRef('')
 
   useEffect(() => {
     const onResize = () => setNarrow(window.innerWidth < 640)
@@ -30,7 +31,24 @@ export function KlineDialog({ open, onOpenChange, code, onCodeChange, items = []
   }, [code, items])
 
   useEffect(() => {
-    if (!open || !code) return
+    if (!open) {
+      seqRef.current += 1
+      prevCodeRef.current = ''
+      setKline(null)
+      setLoading(false)
+      return
+    }
+    if (!code) {
+      seqRef.current += 1
+      prevCodeRef.current = ''
+      setKline(null)
+      setLoading(false)
+      return
+    }
+    if (prevCodeRef.current !== code) {
+      prevCodeRef.current = code
+      setKline(null)
+    }
     const seq = ++seqRef.current
     setLoading(true)
     api

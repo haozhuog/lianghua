@@ -5,6 +5,8 @@ data/cache/history_*.json
 data/cache/last_push.json
 data/cache/qfq/
 data/cache/ui_state.json
+# 整个运行缓存目录都是可再生的（日志、锁文件、分钟线等）
+data/cache/
 # 台账：真实交易/信号记录，只留本地
 data/ledger/
 data/holdings/
@@ -38,3 +40,5 @@ web/node_modules/
 # PyInstaller 输出（根目录下的 build/ dist/；web/dist 是提交的前端产物，不在此列）
 /build/
 /dist/
+# 打包脚本生成的 Windows 版本资源
+packaging/version_info.txt

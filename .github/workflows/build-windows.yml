@@ -1,0 +1,67 @@
+# Windows 真实产物构建：PyInstaller onedir + 自检 + Inno Setup 安装包
+# 手动触发，或推送 v* tag 时触发。主 CI 不跑这个重任务。
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: 主体/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: 主体/web/package-lock.json
+
+      - name: 安装 Python 依赖
+        working-directory: 主体
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: 安装 Inno Setup 6
+        run: choco install innosetup --no-progress -y
+
+      - name: 构建前端
+        working-directory: 主体/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: 打包便携版 + 安装包 + 自检
+        working-directory: 主体
+        run: python packaging/build.py --installer
+
+      - name: 上传 Windows 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: quant-windows-${{ github.sha }}
+          path: |
+            主体/dist/*.zip
+            主体/dist/*.zip.sha256
+            主体/dist/*-setup.exe
+            主体/dist/*-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14

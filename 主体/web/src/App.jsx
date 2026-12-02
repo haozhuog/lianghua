@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -33,14 +33,15 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { useApp, useRunning } from '@/store'
 import { cn } from '@/lib/utils'
-import DataPage from '@/pages/data'
-import StrategyPage from '@/pages/strategy'
-import HoldingsPage from '@/pages/holdings'
-import ForwardPage from '@/pages/forward'
-import WatchPage from '@/pages/watch'
-import BackupPage from '@/pages/backup'
-import SchedulerPage from '@/pages/scheduler'
-import SettingsPage from '@/pages/settings'
+
+const DataPage = lazy(() => import('@/pages/data'))
+const StrategyPage = lazy(() => import('@/pages/strategy'))
+const HoldingsPage = lazy(() => import('@/pages/holdings'))
+const ForwardPage = lazy(() => import('@/pages/forward'))
+const WatchPage = lazy(() => import('@/pages/watch'))
+const BackupPage = lazy(() => import('@/pages/backup'))
+const SchedulerPage = lazy(() => import('@/pages/scheduler'))
+const SettingsPage = lazy(() => import('@/pages/settings'))
 
 const PRIMARY_NAV = [
   { to: '/strategy', label: '策略', sub: '均线反转选股 · 两池评估与买卖计划', icon: Target },
@@ -68,6 +69,7 @@ function Topbar() {
   const setLogOpen = useApp((s) => s.setLogOpen)
   const theme = useApp((s) => s.theme)
   const applyThemeDom = useApp((s) => s.applyThemeDom)
+  const setPersistedTheme = useApp((s) => s.setPersistedTheme)
   const current = useApp((s) => s.current)
   const version = useApp((s) => s.version)
 
@@ -85,6 +87,7 @@ function Topbar() {
     applyThemeDom(next)
     try {
       await api.put('/api/settings', { theme: next })
+      setPersistedTheme(next)
     } catch (e) {
       applyThemeDom(prev)
       toast.error(err(e))
@@ -278,18 +281,20 @@ function Shell() {
       <main className="scroll-thin flex-1 overflow-auto">
         <div className="mx-auto w-full max-w-[1340px] px-3 py-4 pb-20 sm:px-6 sm:py-5 md:pb-8">
           <ErrorBoundary resetKey={location.pathname}>
-            <Routes>
-              <Route path="/" element={<Navigate to="/strategy" replace />} />
-              <Route path="/data" element={<DataPage />} />
-              <Route path="/strategy" element={<StrategyPage />} />
-              <Route path="/holdings" element={<HoldingsPage />} />
-              <Route path="/forward" element={<ForwardPage />} />
-              <Route path="/watch" element={<WatchPage />} />
-              <Route path="/backup" element={<BackupPage />} />
-              <Route path="/scheduler" element={<SchedulerPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<Navigate to="/strategy" replace />} />
-            </Routes>
+            <Suspense fallback={<div className="py-16 text-center text-[13px] text-muted-foreground">加载页面…</div>}>
+              <Routes>
+                <Route path="/" element={<Navigate to="/strategy" replace />} />
+                <Route path="/data" element={<DataPage />} />
+                <Route path="/strategy" element={<StrategyPage />} />
+                <Route path="/holdings" element={<HoldingsPage />} />
+                <Route path="/forward" element={<ForwardPage />} />
+                <Route path="/watch" element={<WatchPage />} />
+                <Route path="/backup" element={<BackupPage />} />
+                <Route path="/scheduler" element={<SchedulerPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="*" element={<Navigate to="/strategy" replace />} />
+              </Routes>
+            </Suspense>
           </ErrorBoundary>
         </div>
       </main>

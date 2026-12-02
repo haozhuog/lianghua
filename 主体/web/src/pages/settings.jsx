@@ -3,6 +3,7 @@ import { Copy, Eye, EyeOff, FolderOpen, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, err } from '@/api'
 import { useApp } from '@/store'
+import { useConfirm } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -14,7 +15,9 @@ const EMPTY = { capital: '', daily_time: '', port: '', theme: 'light', pushplus_
 
 export default function SettingsPage() {
   const applyThemeDom = useApp((s) => s.applyThemeDom)
-  const storeTheme = useApp((s) => s.theme)
+  const persistedTheme = useApp((s) => s.persistedTheme)
+  const setPersistedTheme = useApp((s) => s.setPersistedTheme)
+  const { confirm } = useConfirm()
   const [info, setInfo] = useState(null)
   const [form, setForm] = useState(EMPTY)
   const [selftest, setSelftest] = useState(null)
@@ -34,8 +37,10 @@ export default function SettingsPage() {
   }
 
   useEffect(() => {
-    setForm((f) => (f.theme && f.theme !== storeTheme && info ? { ...f, theme: storeTheme } : f))
-  }, [storeTheme, info])
+    if (!persistedTheme) return
+    setInfo((prev) => (prev && prev.theme !== persistedTheme ? { ...prev, theme: persistedTheme } : prev))
+    setForm((f) => (f.theme && f.theme !== persistedTheme ? { ...f, theme: persistedTheme } : f))
+  }, [persistedTheme])
 
   const dirty = useMemo(() => {
     if (!info) return false
@@ -55,7 +60,9 @@ export default function SettingsPage() {
 
   async function load() {
     try {
-      fill(await api.get('/api/settings'))
+      const s = await api.get('/api/settings')
+      fill(s)
+      setPersistedTheme(s.theme || 'light')
     } catch (e) {
       toast.error(err(e))
     }
@@ -103,6 +110,7 @@ export default function SettingsPage() {
       const s = await api.put('/api/settings', patch)
       fill(s)
       applyThemeDom(s.theme)
+      setPersistedTheme(s.theme)
       toast.success('已保存（端口在下次启动时生效）')
     } catch (e) {
       toast.error(err(e))
@@ -110,8 +118,27 @@ export default function SettingsPage() {
   }
 
   async function clearToken() {
+    const ok = await confirm({
+      title: '确认清除 PushPlus Token？',
+      description: '将清空 config/secret.json 中已保存的推送密钥，其余未保存表单项会保留。',
+      destructive: true,
+      confirmText: '清除',
+    })
+    if (!ok) return
     try {
-      fill(await api.put('/api/settings', { pushplus_token: '' }))
+      const s = await api.put('/api/settings', { pushplus_token: '' })
+      setInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              pushplus_configured: s.pushplus_configured,
+              pushplus_masked: s.pushplus_masked,
+              pushplus_from_env: s.pushplus_from_env,
+              pushplus_from_quant_secret: s.pushplus_from_quant_secret,
+            }
+          : s,
+      )
+      setForm((f) => ({ ...f, pushplus_token: '' }))
       toast.success('已清除 token')
     } catch (e) {
       toast.error(err(e))

@@ -169,6 +169,7 @@ def main(argv=None):
     ap.add_argument("--job", help="内部用：运行指定 job")
     ap.add_argument("--args", help="job 参数（JSON）")
     ap.add_argument("--selftest", action="store_true", help="自检后退出")
+    ap.add_argument("--selftest-json", help="自检结果写入 JSON 文件（供打包脚本读取）")
     ap.add_argument("--net", action="store_true", help="自检时附带网络检查")
     ap.add_argument("--port", type=int, help="指定端口（默认取设置）")
     ap.add_argument("--no-window", action="store_true", help="不开窗口，仅起服务")
@@ -182,6 +183,12 @@ def main(argv=None):
         from server import services
 
         r = services.selftest(net=a.net)
+        if a.selftest_json:
+            try:
+                with open(a.selftest_json, "w", encoding="utf-8") as f:
+                    json.dump(r, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                print(f"[selftest] 写入 {a.selftest_json} 失败: {e}")
         for c in r["checks"]:
             print(("  ✅ " if c["ok"] else "  ❌ ") + c["name"] +
                   (f"  ({c['detail']})" if c["detail"] else ""))

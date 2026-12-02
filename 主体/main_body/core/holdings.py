@@ -343,8 +343,9 @@ def _row_on(df, day):
 
 
 def _trading_days_since(df, buy_day):
+    """持有交易日数（含买入日；买入日非交易日则从下一个交易日算第 1 天）"""
     d = df["日期"].astype(str).str[:10]
-    return int((d > buy_day).sum())
+    return int((d >= buy_day).sum())
 
 
 def _split_factor_on(df, day):
@@ -436,6 +437,23 @@ def _with_raw_prices(ind):
     return ind
 
 
+def _target_above_buy(buy_price, atr_entry, ma20_entry):
+    """目标价必须高于成本；MA20 低于成本时不参与，否则会立即触发“止盈”。"""
+    candidates = [
+        buy_price + s2.TARGET_ATR * atr_entry,
+        buy_price * (1 + s2.TARGET_MAX_PCT / 100.0),
+    ]
+    if math.isfinite(ma20_entry) and ma20_entry > buy_price:
+        candidates.append(ma20_entry)
+    valid = [c for c in candidates if math.isfinite(c) and c > buy_price]
+    if not valid:
+        valid = [buy_price * (1 + s2.TARGET_MAX_PCT / 100.0)]
+    target = round(min(valid), 3)
+    if target <= buy_price:
+        target = round(buy_price + s2.TICK, 3)
+    return target
+
+
 def resolve_levels(plan, buy_price, shares, atr_entry, ma20_entry):
     """把「建仓时锁定的计划」解析成 止损/目标/保本/时间止损（E-66 抽出的纯函数）
 
@@ -451,9 +469,12 @@ def resolve_levels(plan, buy_price, shares, atr_entry, ma20_entry):
         stop = round(buy_price - dist, 3)
     if plan.get("target"):
         target = float(plan["target"])
+        plan_target = target
+        if not (math.isfinite(target) and target > buy_price):
+            target = _target_above_buy(buy_price, atr_entry, ma20_entry)
     else:
-        target = round(min(ma20_entry, buy_price + s2.TARGET_ATR * atr_entry,
-                           buy_price * (1 + s2.TARGET_MAX_PCT / 100.0)), 3)
+        plan_target = None
+        target = _target_above_buy(buy_price, atr_entry, ma20_entry)
     be_trigger = plan.get("be_trigger") or round(buy_price + s2.BE_ATR * atr_entry, 3)
     be_price = plan.get("be_price")
     fee_warn = ""
@@ -470,7 +491,7 @@ def resolve_levels(plan, buy_price, shares, atr_entry, ma20_entry):
         "stop": stop, "target": target, "be_trigger": be_trigger,
         "be_price": float(be_price), "fee_warn": fee_warn,
         "time_stop_days": int(plan.get("time_stop_days") or s2.TIME_STOP_DAYS),
-        "abandon_open": plan.get("abandon_open") or target,
+        "abandon_open": plan.get("abandon_open") or plan_target or target,
     }
 
 
@@ -486,7 +507,7 @@ def judge(pnl_pct, price, ma20_raw, stop, target, eff_stop,
                   "收盘 %.3f 回落至成本 %.3f" % (price, eff_stop))
         sigs.append(("保本离场", detail))
     if price >= target:
-        sigs.append(("回归到位", "收盘 %.3f ≥ 目标 %.3f（买入时 MA20）" % (price, target)))
+        sigs.append(("回归到位", "收盘 %.3f ≥ 目标 %.3f" % (price, target)))
     if hold_days >= time_stop_days:
         sigs.append(("时间止损", "已持有 %d 个交易日（上限 %d）" % (hold_days, time_stop_days)))
 
@@ -495,7 +516,7 @@ def judge(pnl_pct, price, ma20_raw, stop, target, eff_stop,
     elif any(x[0] == "保本离场" for x in sigs):
         verdict, level = "★★★ 回落至成本，保本离场", 3
     elif any(x[0] == "回归到位" for x in sigs):
-        verdict, level = "★★★ 已到目标（MA20），止盈卖出", 3
+        verdict, level = "★★★ 已到目标，止盈卖出", 3
     elif any(x[0] == "时间止损" for x in sigs):
         verdict, level = "★★★ 到时间上限，了结", 3
     elif pnl_pct <= -2.0:

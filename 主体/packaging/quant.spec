@@ -20,9 +20,12 @@ SPECPATH = os.path.abspath(SPECPATH)  # noqa: F821  (PyInstaller 注入)
 ROOT = os.path.dirname(SPECPATH)
 WEB_DIST = os.path.join(ROOT, "web", "dist")
 ICON = os.path.join(SPECPATH, "量化面板.ico")
+VERSION_FILE = os.path.join(SPECPATH, "version_info.txt")
 
 if not os.path.isfile(os.path.join(WEB_DIST, "index.html")):
     raise SystemExit(f"缺少前端构建产物 {WEB_DIST}/index.html，请先 cd web && npm run build")
+if not os.path.isfile(ICON):
+    raise SystemExit(f"缺少应用图标 {ICON}，请先运行 python packaging/make_icon.py")
 
 # ---- 数据文件 -------------------------------------------------------------
 datas = [
@@ -62,8 +65,16 @@ for pkg in ("pythonnet", "clr_loader"):  # pywebview 的 Windows 后端（WinFor
         datas += d
         binaries += b
         hiddenimports += h
-    except Exception:
-        pass
+    except Exception as e:
+        if os.name == "nt":
+            raise SystemExit(
+                f"[spec] 缺少 {pkg}（pywebview 的 Windows 后端）：{e}\n"
+                "请先 python -m pip install -r requirements.txt"
+            ) from e
+        print(f"[spec] collect_all({pkg}) 失败（非 Windows 可忽略）: {e}")
+if os.name == "nt":
+    # pythonnet 的顶层 clr 模块不在 pythonnet 包内，显式收进来。
+    hiddenimports.append("clr")
 try:
     binaries += collect_dynamic_libs("py_mini_racer")
 except Exception:
@@ -111,7 +122,8 @@ exe = EXE(  # noqa: F821
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=ICON if os.path.isfile(ICON) else None,
+    icon=ICON,
+    version=VERSION_FILE if os.path.isfile(VERSION_FILE) else None,
 )
 coll = COLLECT(  # noqa: F821
     exe,

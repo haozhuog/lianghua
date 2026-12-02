@@ -345,7 +345,8 @@ def job_watch_loop(ctx, args):
 
     def on_data(a, df):
         ctx.event("watch", {"code": a.get("code") if a else None,
-                            "analysis": _jsonable(a), "bars": _bars(df)})
+                            "analysis": _jsonable(a),
+                            "bars": _bars(df) if df is not None else []})
 
     ctx.phase("watch")
     # 由 watcher.loop 统一驱动首轮抓取、on_data 推送与告警持久化，避免首轮重复拉取

@@ -1068,4 +1068,9 @@ def get_target_date(now=None, refresh_online=True):
         prior = [d for d in cal if d < today]
         if prior:
             return prior[-1]
+    if not cal:
+        _log.warning("交易日历为空，降级为工作日推断：%s", fallback)
+    else:
+        _log.warning("交易日历仅覆盖至 %s，目标日 %s 超出覆盖范围，降级为工作日推断",
+                    cal[-1], fallback)
     return fallback

@@ -597,6 +597,11 @@ def loop(codes, levels=None, interval=POLL, out=print, should_stop=None,
                             state.update(snapshot)
             except Exception as e:
                 out("  [信息跟踪] %s 出错: %s" % (code, e))
+                if on_data is not None:
+                    try:
+                        on_data({"code": code, "name": lv.get("name", ""), "error": str(e)}, None)
+                    except Exception as cb_err:
+                        _log().debug("loop 错误回调失败: %s", cb_err, exc_info=True)
             if should_stop is not None and should_stop():
                 out("[信息跟踪] 已停止")
                 return

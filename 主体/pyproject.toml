@@ -1,14 +1,14 @@
 # E-62：把 ruff 规则固化成配置，避免「本地能过、CI 才报」与规则漂移
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["F", "E9", "B"]
 ignore = [
     # B008：FastAPI 的 Body(...) 就是写在默认值里的惯用法，路由层必须放行
     "B008",
-    # B905：zip(strict=) 需要 3.10+；项目要兼容 3.9 打包环境
+    # B905：zip(strict=) 需要 3.10+；项目运行时要求 Python 3.11+（构建机 3.13）
     "B905",
 ]
 

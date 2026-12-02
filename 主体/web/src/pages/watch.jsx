@@ -55,6 +55,10 @@ export default function WatchPage() {
     })
     return lv
   }, [codeList, plans])
+  const visibleItems = useMemo(
+    () => items.filter((a) => codeList.includes(String(a.code))),
+    [items, codeList],
+  )
   const looping = running && current?.job === 'watch_loop'
 
   function mergeItems(list) {
@@ -72,7 +76,7 @@ export default function WatchPage() {
       ;[...(d.watch || []), ...(d.rec || [])].forEach((s) => {
         lv[String(s.code)] = s
       })
-      setPlans((prev) => ({ ...prev, ...lv }))
+      setPlans((prev) => (replaceCodes ? { ...prev, ...lv } : { ...lv, ...prev }))
       const nextCodes = Object.keys(lv).join(', ')
       if (replaceCodes) {
         if (nextCodes) setCodes(nextCodes)
@@ -109,10 +113,11 @@ export default function WatchPage() {
   }
 
   function syncFromStore() {
-    const list = Object.values(useApp.getState().watchData || {})
+    const { watchData, watchUpdatedAt } = useApp.getState()
+    const list = Object.values(watchData || {})
     if (list.length) {
       mergeItems(list.map((x) => ({ ...x.analysis, bars: x.bars })))
-      setLastTime(Date.now() / 1000)
+      setLastTime(watchUpdatedAt || Date.now() / 1000)
       setCachedFlag(false)
     }
   }
@@ -248,7 +253,7 @@ export default function WatchPage() {
         </span>
       </div>
 
-      {!items.length ? (
+      {!visibleItems.length ? (
         <div className="dossier-sheet px-4 py-12 text-center text-[12px] text-muted-foreground">
           <div>尚无分时数据。点击「刷新一次」拉取 5 分钟分时并按盯盘规则打分，或「持续盯盘」由后台轮询。</div>
           {codeList.length > 0 && (
@@ -258,8 +263,8 @@ export default function WatchPage() {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(430px,1fr))] gap-4">
-          {items.map((a) => {
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,430px),1fr))] gap-4">
+          {visibleItems.map((a) => {
             const vType = verdictType(a.verdict)
             const p = plans[String(a.code)]
             return (

@@ -210,10 +210,10 @@ export default function BackupPage() {
                         <Button variant="link" size="xs" className="h-auto p-1" onClick={() => show(s)}>
                           查看
                         </Button>
-                        <Button variant="link" size="xs" className="h-auto p-1" onClick={() => askRestore(s)}>
+                        <Button variant="link" size="xs" className="h-auto p-1" disabled={running} onClick={() => askRestore(s)}>
                           回档
                         </Button>
-                        <Button variant="link" size="xs" className="h-auto p-1 text-destructive" onClick={() => remove(s)}>
+                        <Button variant="link" size="xs" className="h-auto p-1 text-destructive" disabled={running} onClick={() => remove(s)}>
                           删除
                         </Button>
                       </TableCell>

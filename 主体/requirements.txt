@@ -32,6 +32,9 @@ xlrd==2.0.2
 fastapi==0.165.0
 uvicorn[standard]==0.55.0
 pywebview==6.2.1
-# ---- 打包（仅构建机需要）----
-pyinstaller>=6.10
+# Windows 上 pywebview 需要 pythonnet + clr_loader；显式 pin 住，避免构建机静默退回浏览器
+pythonnet==3.2.1; sys_platform == "win32"
+clr_loader==0.3.1; sys_platform == "win32"
+# ---- 打包（仅构建机需要，Python 3.13 x64）----
+pyinstaller==6.22.3
 
