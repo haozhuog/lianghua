@@ -23,7 +23,7 @@ DEFAULTS = {
     "capital": None,        # None → 沿用 settings.CAPITAL 默认值
     "port": 8765,
     "daily_time": "15:40",
-    "theme": "dark",
+    "theme": "light",
     "last_port": None,      # 最近一次实际监听端口（单实例检测用）
 }
 

@@ -199,24 +199,26 @@ def test_e17_e18_e19_frontend_fixes_and_built_dist():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     web_src = os.path.join(root, "web", "src")
 
-    watch = open(os.path.join(web_src, "pages", "Watch.vue"), encoding="utf-8").read()
+    watch = open(os.path.join(web_src, "pages", "watch.jsx"), encoding="utf-8").read()
     assert "a.state" not in watch
     assert "orb_state" in watch and "mom_tag" in watch
     assert "syncFromStore" in watch
 
-    holdings = open(os.path.join(web_src, "pages", "Holdings.vue"), encoding="utf-8").read()
-    assert ':precision="0"' in holdings
+    holdings = open(os.path.join(web_src, "pages", "holdings.jsx"), encoding="utf-8").read()
+    # 份额必须是 >=100 的整数：React 版在提交前校验，避免原生 step 拦截 150 股等合法手数
+    assert "Number.isInteger(shares)" in holdings and "shares < 100" in holdings
     assert "formatLedgerCell" in holdings
 
-    settings_vue = open(os.path.join(web_src, "pages", "Settings.vue"), encoding="utf-8").read()
-    assert "showToken" not in settings_vue
+    settings_vue = open(os.path.join(web_src, "pages", "settings.jsx"), encoding="utf-8").read()
+    # token 只显示掩码/占位，不回填明文；来自环境变量或 secret 文件时只读
     assert "pushplus_from_quant_secret" in settings_vue
+    assert "pushplus_masked" in settings_vue and "tokenLocked" in settings_vue
 
-    data_vue = open(os.path.join(web_src, "pages", "Data.vue"), encoding="utf-8").read()
-    assert data_vue.count(':disabled="store.running"') >= 3
+    data_vue = open(os.path.join(web_src, "pages", "data.jsx"), encoding="utf-8").read()
+    assert data_vue.count("disabled={running}") >= 3
 
-    strategy_vue = open(os.path.join(web_src, "pages", "Strategy.vue"), encoding="utf-8").read()
-    assert "const cur = selected.value ? all.find((s) => String(s.code) === selected.value) : null" in strategy_vue
+    strategy_vue = open(os.path.join(web_src, "pages", "strategy.jsx"), encoding="utf-8").read()
+    assert "const cur = selected ? all.find((s) => String(s.code) === selected) : null" in strategy_vue
 
     store_js = open(os.path.join(web_src, "store.js"), encoding="utf-8").read()
     assert "_watchTaskId" in store_js

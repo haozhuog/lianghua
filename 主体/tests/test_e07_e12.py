@@ -249,14 +249,14 @@ def test_e11_e12_frontend_sse_recovery_and_numeric_level_built():
     root = pathlib.Path(__file__).resolve().parents[1]
     api_js = (root / "web" / "src" / "api.js").read_text(encoding="utf-8")
     store_js = (root / "web" / "src" / "store.js").read_text(encoding="utf-8")
-    holdings_vue = (root / "web" / "src" / "pages" / "Holdings.vue").read_text(encoding="utf-8")
-    watch_vue = (root / "web" / "src" / "pages" / "Watch.vue").read_text(encoding="utf-8")
+    holdings_vue = (root / "web" / "src" / "pages" / "holdings.jsx").read_text(encoding="utf-8")
+    watch_vue = (root / "web" / "src" / "pages" / "watch.jsx").read_text(encoding="utf-8")
 
     # 源码静态断言
     assert "failures" in api_js and "EventSource.CLOSED" in api_js
     assert "_onSseError" in store_js and "e?.status === 404" in store_js
     assert "Number(lv)" in holdings_vue and "n >= 3" in holdings_vue
-    assert "pushAlert" in watch_vue and "push: pushAlert.value" in watch_vue
+    assert "pushAlert" in watch_vue and "push: pushAlert" in watch_vue
 
     # 若系统有 node，直接对编译后/提取逻辑做运行时行为验证
     node = subprocess.run(["which", "node"], capture_output=True, text=True)

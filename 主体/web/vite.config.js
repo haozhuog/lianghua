@@ -1,10 +1,18 @@
 import { defineConfig } from 'vite'
-import vue from '@vitejs/plugin-vue'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.dirname(fileURLToPath(import.meta.url))
 
 // base './'：静态页由 FastAPI 从根路径提供，打包进 exe 后也不依赖绝对路径
 export default defineConfig({
   base: './',
-  plugins: [vue()],
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: { '@': path.resolve(root, 'src') },
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

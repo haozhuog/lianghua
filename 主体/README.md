@@ -1,6 +1,6 @@
 # 量化面板（桌面版）
 
-ETF 量化项目的桌面版外壳：FastAPI 本地服务 + Vue 3 界面，复用 `main_body/core/*` 的全部策略、持仓、前向、盯盘逻辑。
+ETF 量化项目的桌面版外壳：FastAPI 本地服务 + React 19 界面，复用 `main_body/core/*` 的全部策略、持仓、前向、盯盘逻辑。
 
 ## 目录
 
@@ -8,7 +8,7 @@ ETF 量化项目的桌面版外壳：FastAPI 本地服务 + Vue 3 界面，复�
 主体/
 ├── main_body/     原有后端（策略 / 数据 / 持仓 / 前向 / 盯盘 / 推送）
 ├── server/        FastAPI：任务管理（子进程 + SSE）、只读/写 API、计划任务
-├── web/           Vue 3 + Vite 前端（Element Plus 暗色 + ECharts）
+├── web/           React 19 + Vite + Tailwind v4 + shadcn/ui 前端（ECharts）
 ├── desktop.py     桌面入口：起服务 → pywebview 开窗（失败回退浏览器）
 ├── packaging/     PyInstaller spec + build.py + 便携包 README
 └── tests/         pytest
