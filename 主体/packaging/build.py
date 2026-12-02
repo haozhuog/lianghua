@@ -379,10 +379,13 @@ def build_installer(version):
         raise SystemExit("找不到 ISCC.exe：请安装 Inno Setup 6，或设置 INNO_SETUP_ISCC")
     v = str(version.get("version") or "0.0.0")
     v4 = ".".join(str(x) for x in _version_tuple(v))
-    subprocess.check_call(
-        [iscc, f"/DMyAppVersion={v}", f"/DMyAppVersion4={v4}", INSTALLER],
-        cwd=HERE,
-    )
+    cmd = [iscc, f"/DMyAppVersion={v}", f"/DMyAppVersion4={v4}"]
+    # 完整安装的 Inno Setup 带中文语言文件；Chocolatey 精简包可能没有，退回英文。
+    lang = os.path.join(os.path.dirname(iscc), "Languages", "ChineseSimplified.isl")
+    if os.path.isfile(lang):
+        cmd.append(f"/DMyLangFile={lang}")
+    cmd.append(INSTALLER)
+    subprocess.check_call(cmd, cwd=HERE)
     path = os.path.join(DIST, f"{APP_NAME}-v{v}-win64-setup.exe")
     if not os.path.isfile(path):
         raise SystemExit(f"Inno Setup 未生成 {path}")

@@ -12,6 +12,10 @@
 #ifndef MyAppVersion4
   #define MyAppVersion4 "1.0.0.0"
 #endif
+#ifndef MyLangFile
+  ; 有中文语言文件时由 build.py 传入；否则退回 Inno Setup 自带英文
+  #define MyLangFile "compiler:Default.isl"
+#endif
 #define MyAppName "量化面板"
 #define MyAppExeName "量化面板.exe"
 #define MyAppPublisher "量化面板"
@@ -45,7 +49,7 @@ VersionInfoProductVersion={#MyAppVersion}
 VersionInfoVersion={#MyAppVersion4}
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "default"; MessagesFile: "{#MyLangFile}"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标："; Flags: unchecked
